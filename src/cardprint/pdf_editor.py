@@ -16,7 +16,7 @@ from .export import (
     fingerprint_file,
     get_default_original_guard,
 )
-from .fonts import validate_text_glyphs
+from .fonts import load_pil_font, validate_text_glyphs
 from .geometry import (
     FONT_SIZE_MAX_PT,
     FONT_SIZE_MIN_PT,
@@ -353,6 +353,50 @@ def create_upright_text_overlay(
     )
 
 
+def check_text_overlay_fit(overlay: PdfTextOverlay) -> str | None:
+    """Estimate whether ``overlay`` text fits inside its box; return a Russian error or None."""
+    try:
+        validate_text_glyphs(overlay.text, overlay.font_family)
+    except ValueError as exc:
+        return str(exc)
+
+    box_w = overlay.height_pt if overlay.rotation_deg in (90, 270) else overlay.width_pt
+    box_h = overlay.width_pt if overlay.rotation_deg in (90, 270) else overlay.height_pt
+    font = load_pil_font(overlay.font_family, overlay.font_size_pt, 72.0)
+
+    normalized = overlay.text.replace("\r\n", "\n").replace("\r", "\n")
+    paragraphs = normalized.split("\n")
+    total_lines = 0
+    for para in paragraphs:
+        words = para.split()
+        if not words:
+            total_lines += 1
+            continue
+        current = ""
+        for word in words:
+            if font.getlength(word) > box_w + 1.0:
+                return (
+                    "Текст слишком широк для выбранной рамки. "
+                    "Увеличьте ширину рамки или уменьшите размер шрифта."
+                )
+            candidate = word if not current else f"{current} {word}"
+            if font.getlength(candidate) <= box_w + 0.5:
+                current = candidate
+            else:
+                total_lines += 1
+                current = word
+        if current:
+            total_lines += 1
+
+    required_h = total_lines * overlay.font_size_pt * 1.2
+    if required_h > box_h + 1.5:
+        return (
+            "Текст не помещается по высоте выбранной рамки. "
+            "Увеличьте высоту рамки или уменьшите размер шрифта."
+        )
+    return None
+
+
 def validate_overlay_for_page(overlay: PdfTextOverlay, page: PdfPageState) -> None:
     """Validate glyph support and unrotated page bounds without clipping or shrinking text."""
     validate_text_glyphs(overlay.text, overlay.font_family)
@@ -675,7 +719,7 @@ class PdfDocumentSession:
 
 
 def export_edited_pdf(
-    session: PdfDocumentSession,
+    session: PdfDocumentSession | PdfSessionSnapshot,
     target: str | Path,
     *,
     overwrite: bool = False,
@@ -684,7 +728,7 @@ def export_edited_pdf(
     subset_fonts: bool = True,
 ) -> Path:
     """Validate snapshot, sources, and overlays, then safely export edited vector PDF via T-19."""
-    snap = session.snapshot()
+    snap = session if isinstance(session, PdfSessionSnapshot) else session.snapshot()
     if not snap.sources or not snap.pages:
         raise ValueError("Нет открытого PDF для сохранения.")
     if len(snap.sources) > 1:
@@ -692,7 +736,12 @@ def export_edited_pdf(
             "Объединение нескольких источников в одном экспорте выполняется на следующем этапе."
         )
 
-    guard = original_guard if original_guard is not None else session._original_guard
+    if original_guard is not None:
+        guard = original_guard
+    elif isinstance(session, PdfDocumentSession):
+        guard = session._original_guard
+    else:
+        guard = get_default_original_guard()
     source = snap.sources[0][1]
     for _, src in snap.sources:
         guard.record_fingerprint(src.fingerprint)

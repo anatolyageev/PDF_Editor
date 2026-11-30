@@ -7,7 +7,7 @@ import numpy as np
 import pymupdf
 import pytest
 from PIL import Image
-from PySide6.QtCore import QByteArray, QMimeData, QPointF, Qt, QUrl
+from PySide6.QtCore import QByteArray, QMimeData, QPoint, QPointF, Qt, QUrl
 from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QImage
 from PySide6.QtWidgets import (
     QApplication,
@@ -2282,6 +2282,8 @@ class DummyPdfWorkspace(PdfWorkspaceBase):
 
 
 def test_dual_mode_shell_defaults_to_cards_and_keeps_pdf_placeholder_disabled(qtbot, tmp_path):
+    from cardprint.ui.pdf_view import PdfEditorWidget
+
     window = MainWindow()
     qtbot.addWidget(window)
     window.show()
@@ -2291,24 +2293,14 @@ def test_dual_mode_shell_defaults_to_cards_and_keeps_pdf_placeholder_disabled(qt
     assert window.workspace_stack.currentIndex() == 0
     assert window.active_mode == MODE_CARDS
 
-    # Segmented switcher keeps Mode 1 active and Mode 2 disabled as an honest placeholder.
+    # Default Mode 2 mounts PdfEditorWidget cleanly while keeping Mode 1 active and sole primary CTA.
     assert window.cards_mode_button.isEnabled()
     assert window.cards_mode_button.isChecked()
     assert window.pdf_mode_button.isCheckable()
-    assert not window.pdf_mode_button.isEnabled()
-    assert "в разработке" in window.pdf_mode_button.text().lower()
-    assert isinstance(window.pdf_workspace, PdfPlaceholderWorkspace)
-    assert window.pdf_workspace.is_placeholder
-    assert not window.pdf_workspace.isEnabled()
+    assert window.pdf_mode_button.isEnabled()
+    assert isinstance(window.pdf_workspace, PdfEditorWidget)
+    assert not window.pdf_workspace.is_placeholder
 
-    # Placeholder stays disabled and refuses mode activation.
-    assert not window.set_mode(MODE_PDF)
-    assert window.active_mode == MODE_CARDS
-    assert window.workspace_stack.currentIndex() == 0
-    assert window.cards_mode_button.isChecked()
-    assert "в разработке" in window.statusBar().currentMessage().lower()
-
-    # Dropping local files while placeholder is mounted does not break Mode 1 and only primary CTA is pdf_button.
     primary_buttons = [
         btn for btn in window.findChildren(QPushButton) if btn.property("variant") == "primary"
     ]
@@ -2316,7 +2308,19 @@ def test_dual_mode_shell_defaults_to_cards_and_keeps_pdf_placeholder_disabled(qt
     assert window.preview_nav_button.isVisible()
     assert window.png_button.isVisible()
 
-    # Placeholder itself rejects direct drop routing when tested in isolation.
+    # Explicitly mounting PdfPlaceholderWorkspace keeps Mode 2 disabled as a development placeholder.
+    window.set_pdf_workspace(window.pdf_placeholder)
+    assert not window.pdf_mode_button.isEnabled()
+    assert "в разработке" in window.pdf_mode_button.text().lower()
+    assert isinstance(window.pdf_workspace, PdfPlaceholderWorkspace)
+    assert window.pdf_workspace.is_placeholder
+    assert not window.pdf_workspace.isEnabled()
+    assert not window.set_mode(MODE_PDF)
+    assert window.active_mode == MODE_CARDS
+    assert window.workspace_stack.currentIndex() == 0
+    assert window.cards_mode_button.isChecked()
+    assert "в разработке" in window.statusBar().currentMessage().lower()
+
     pdf_file = tmp_path / "sample.pdf"
     _make_multipage_pdf(pdf_file, pages=1)
     mime = QMimeData()
@@ -2504,3 +2508,369 @@ def test_dual_mode_shared_original_guard_and_dirty_close_guard(
         == b"EDIT:\xd0\x94\xd0\xbe\xd0\xb1\xd0\xb0\xd0\xb2\xd0\xbb\xd0\xb5\xd0\xbd \xd1\x82\xd0\xb5\xd0\xba\xd1\x81\xd1\x82"
     )
     assert window._closed
+
+
+def test_pdf_editor_ui_open_add_cyrillic_text_style_undo_redo_and_export(
+    qtbot, tmp_path, monkeypatch
+):
+    from cardprint.ui.pdf_view import PdfEditorWidget
+
+    errors: list[str] = []
+    questions: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: errors.append(a[-1]))
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *a: (questions.append(a[-2]), QMessageBox.StandardButton.Yes)[1],
+    )
+
+    src_pdf = tmp_path / "vector_two.pdf"
+    _make_multipage_pdf(src_pdf, pages=2)
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.show()
+    qtbot.waitExposed(window)
+
+    assert isinstance(window.pdf_workspace, PdfEditorWidget)
+    pdf_ws = window.pdf_workspace
+    qtbot.mouseClick(window.pdf_mode_button, Qt.MouseButton.LeftButton)
+    assert window.active_mode == MODE_PDF
+
+    # Open PDF via drag-and-drop onto the window in Mode 2; verify lazy thumbnails + page 1 render.
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(src_pdf))])
+    _dispatch_drop(window, mime)
+    qtbot.waitUntil(
+        lambda: (
+            pdf_ws.session is not None
+            and pdf_ws.pages_list.count() == 2
+            and not pdf_ws.pages_list.item(0).icon().isNull()
+            and pdf_ws.canvas._pixmap_item is not None
+            and not window.tasks
+        ),
+        timeout=20000,
+    )
+    assert pdf_ws.page_count_label.text() == "Страниц: 2"
+    assert window.sources.count() == 0
+
+    # Switch to page 2 and place a Cyrillic text box using the «Текст» tool + canvas click.
+    pdf_ws.pages_list.setCurrentRow(1)
+    qtbot.waitUntil(
+        lambda: (
+            pdf_ws.current_page_id == pdf_ws.session.pages[1].page_id
+            and pdf_ws.canvas._pixmap_item is not None
+            and not window.tasks
+        ),
+        timeout=20000,
+    )
+    qtbot.mouseClick(pdf_ws.text_tool_button, Qt.MouseButton.LeftButton)
+    assert pdf_ws.canvas.tool_mode == "text"
+    click_pos = pdf_ws.canvas.mapFromScene(QPointF(80.0, 120.0))
+    qtbot.mouseClick(pdf_ws.canvas.viewport(), Qt.MouseButton.LeftButton, pos=click_pos)
+
+    page2 = pdf_ws._current_page()
+    assert page2 is not None and len(page2.overlays) == 1
+    assert pdf_ws.canvas.tool_mode == "select"
+    ov_id = page2.overlays[0].id
+    assert pdf_ws.canvas.selected_overlay_id == ov_id
+    assert window.undo_button.isEnabled()
+
+    # Edit text inside text_edit and verify native typing Ctrl+Z / Delete do not affect Mode 2 Undo.
+    depth_after_place = pdf_ws.history.undo_depth
+    pdf_ws.text_edit.setFocus()
+    qtbot.waitUntil(pdf_ws.text_edit.hasFocus, timeout=2000)
+    qtbot.keyClicks(pdf_ws.text_edit, " ABC")
+    window._shortcut_undo()
+    qtbot.keyClick(pdf_ws.text_edit, Qt.Key.Key_Delete)
+    assert len(pdf_ws._current_page().overlays) == 1
+    assert pdf_ws.history.undo_depth >= depth_after_place
+
+    pdf_ws.text_edit.setPlainText("Кириллица ЇїЄєҐґ №5")
+    pdf_ws._flush_text_history()
+    pdf_ws.font_combo.setCurrentIndex(pdf_ws.font_combo.findData("serif"))
+    pdf_ws.align_combo.setCurrentIndex(pdf_ws.align_combo.findData("center"))
+    pdf_ws.size_spin.setValue(15.0)
+    pdf_ws.opacity_spin.setValue(80.0)
+    pdf_ws.set_overlay_color("#1d4ed8")
+
+    # Undo & Redo work cleanly through Mode 2 toolbar buttons.
+    qtbot.mouseClick(window.undo_button, Qt.MouseButton.LeftButton)
+    assert pdf_ws._current_page().overlays[0].color_hex == "#111827"
+    qtbot.mouseClick(window.redo_button, Qt.MouseButton.LeftButton)
+    edited = pdf_ws._current_page().overlays[0]
+    assert edited.text == "Кириллица ЇїЄєҐґ №5"
+    assert edited.font_family == "serif"
+    assert edited.align == "center"
+    assert edited.font_size_pt == 15.0
+    assert edited.opacity == pytest.approx(0.8)
+    assert edited.color_hex == "#1d4ed8"
+    assert pdf_ws.is_dirty()
+
+    # Exporting over the opened original PDF is blocked by the shared T-21 guard without prompt.
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(src_pdf), ""))
+    window.pdf_button.click()
+    qtbot.waitUntil(lambda: not window.tasks, timeout=20000)
+    assert errors and not questions
+
+    # Exporting to an existing non-original file confirms replacement and writes vector Cyrillic PDF.
+    out_pdf = tmp_path / "edited_from_ui.pdf"
+    out_pdf.write_bytes(b"old-content")
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(out_pdf), ""))
+    window.pdf_button.click()
+    qtbot.waitUntil(
+        lambda: pdf_ws.last_exported_path == out_pdf and not window.tasks, timeout=20000
+    )
+    assert questions
+    assert not pdf_ws.is_dirty()
+    assert pdf_ws.open_exported_button.isVisible()
+    assert pdf_ws.open_exported_button.text() == "Открыть сохранённый файл"
+
+    with pymupdf.open(out_pdf) as doc:
+        assert doc.page_count == 2
+        text_p2 = doc[1].get_text()
+        assert "CARD 2" in text_p2
+        assert "Кириллица ЇїЄєҐґ №5" in text_p2
+
+    window.close()
+    qtbot.waitUntil(lambda: window._closed, timeout=10000)
+
+
+def test_pdf_editor_ui_hit_test_drag_resize_rotated_cropped_zoom_and_text_fit_error(
+    qtbot, tmp_path, monkeypatch
+):
+    errors: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: errors.append(a[-1]))
+
+    # Rotated 90° page with nonzero CropBox and MediaBox.
+    src_pdf = tmp_path / "rot_crop.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=400, height=600)
+    page.set_mediabox(pymupdf.Rect(0, 0, 400, 600))
+    page.set_cropbox(pymupdf.Rect(50, 40, 350, 520))
+    page.set_rotation(90)
+    doc.save(src_pdf)
+    doc.close()
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.show()
+    qtbot.waitExposed(window)
+    assert window.set_mode(MODE_PDF)
+    pdf_ws = window.pdf_workspace
+    pdf_ws.resize(1100, 700)
+    QApplication.processEvents()
+
+    assert pdf_ws.open_pdf(src_pdf, force=True)
+    qtbot.waitUntil(
+        lambda: (
+            pdf_ws.session is not None
+            and pdf_ws.canvas._pixmap_item is not None
+            and not window.tasks
+        ),
+        timeout=20000,
+    )
+
+    # Zoom canvas and place upright text via viewport click.
+    pdf_ws.canvas.zoom(1.5)
+    zoom_before = pdf_ws.canvas.zoom_factor
+    placed = pdf_ws.place_text_at(60.0, 260.0, text="ТЕСТ поворот")
+    assert placed is not None
+    assert placed.rotation_deg == 90
+
+    # Hit-test body at viewport center of overlay, drag to move -> 1 Undo step + preserved zoom.
+    page_state = pdf_ws._current_page()
+    disp_rect = page_state.adapter.unrotated_to_display_rect(
+        (placed.x_pt, placed.y_pt, placed.x_pt + placed.width_pt, placed.y_pt + placed.height_pt)
+    )
+    center_unrot = page_state.adapter.display_to_unrotated_point(
+        ((disp_rect[0] + disp_rect[2]) / 2, (disp_rect[1] + disp_rect[3]) / 2)
+    )
+    start_vp = pdf_ws.canvas.mapFromScene(QPointF(*center_unrot))
+    dest_vp = start_vp + QPoint(36, 24)
+    depth_before_move = pdf_ws.history.undo_depth
+
+    qtbot.mousePress(pdf_ws.canvas.viewport(), Qt.MouseButton.LeftButton, pos=start_vp)
+    qtbot.mouseMove(pdf_ws.canvas.viewport(), dest_vp)
+    assert pdf_ws.canvas.is_dragging
+    qtbot.mouseRelease(pdf_ws.canvas.viewport(), Qt.MouseButton.LeftButton, pos=dest_vp)
+
+    moved = pdf_ws._current_page().overlays[0]
+    assert pdf_ws.history.undo_depth == depth_before_move + 1
+    assert (moved.x_pt, moved.y_pt) != (placed.x_pt, placed.y_pt)
+    assert pdf_ws.canvas.zoom_factor == pytest.approx(zoom_before)
+
+    # Drag resize handle via Qt mouse events -> changes box size + undoable.
+    handle_vp = pdf_ws.canvas.overlay_resize_handle_viewport_pos(moved.id)
+    assert handle_vp is not None
+    handle_pt = handle_vp.toPoint()
+    resize_dest = handle_pt + QPoint(40, 20)
+    qtbot.mousePress(pdf_ws.canvas.viewport(), Qt.MouseButton.LeftButton, pos=handle_pt)
+    qtbot.mouseMove(pdf_ws.canvas.viewport(), resize_dest)
+    qtbot.mouseRelease(pdf_ws.canvas.viewport(), Qt.MouseButton.LeftButton, pos=resize_dest)
+
+    resized = pdf_ws._current_page().overlays[0]
+    assert (resized.width_pt, resized.height_pt) != (moved.width_pt, moved.height_pt)
+
+    # Trigger text-fit overflow at huge size: save is blocked cleanly until undone.
+    pdf_ws.size_spin.setValue(72.0)
+    pdf_ws.text_edit.setPlainText("Длинный не влезающий заголовок на несколько строк")
+    pdf_ws._flush_text_history()
+    assert not pdf_ws.can_save()
+    assert not window.pdf_button.isEnabled()
+    assert pdf_ws.overlay_error_label.isVisible()
+    assert not pdf_ws.save_document()
+    assert errors
+
+    # Undo twice back to valid resized overlay and export rotated PDF.
+    pdf_ws.undo()
+    pdf_ws.undo()
+    assert pdf_ws.can_save() and not pdf_ws.overlay_error_label.isVisible()
+    valid_ov = pdf_ws._current_page().overlays[0]
+    expected_disp = pdf_ws._current_page().adapter.unrotated_to_display_rect(
+        (
+            valid_ov.x_pt,
+            valid_ov.y_pt,
+            valid_ov.x_pt + valid_ov.width_pt,
+            valid_ov.y_pt + valid_ov.height_pt,
+        )
+    )
+
+    out_pdf = tmp_path / "rot_crop_edited.pdf"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(out_pdf), ""))
+    assert pdf_ws.save_document()
+    qtbot.waitUntil(lambda: out_pdf.exists() and not window.tasks, timeout=20000)
+
+    with pymupdf.open(out_pdf) as out_doc:
+        p = out_doc[0]
+        assert p.rotation == 90
+        assert "ТЕСТ поворот" in p.get_text()
+        pix = p.get_pixmap(matrix=pymupdf.Matrix(1, 1), alpha=False)
+        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+        ys, xs = np.where(arr.mean(axis=2) < 200)
+        assert len(xs) > 0
+        assert expected_disp[0] - 2 <= int(xs.min())
+        assert int(xs.max()) <= expected_disp[2] + 2
+        assert expected_disp[1] - 2 <= int(ys.min())
+        assert int(ys.max()) <= expected_disp[3] + 2
+
+    window.close()
+    qtbot.waitUntil(lambda: window._closed, timeout=10000)
+
+
+def test_pdf_editor_ui_stale_results_document_replacement_mode_switch_and_save_cancel_failure(
+    qtbot, tmp_path, synthetic_card, monkeypatch
+):
+    from cardprint.pdf_worker import (
+        InspectPdfDetailedRequest,
+        RenderEditorPageRequest,
+        ThumbnailBatchRequest,
+    )
+
+    errors: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: errors.append(a[-1]))
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Yes)
+
+    doc_a = tmp_path / "doc_a.pdf"
+    doc_b = tmp_path / "doc_b.pdf"
+    _make_multipage_pdf(doc_a, pages=2)
+    _make_multipage_pdf(doc_b, pages=1)
+
+    window, controller = _setup_front_with_controller(qtbot, tmp_path, synthetic_card)
+
+    # Intercept Mode 2's submit_pdf calls deterministically so we can deliver stale results out of order.
+    queued_pdf: list[tuple[object, object, object]] = []
+
+    def fake_submit_pdf(
+        req, success, error=None, *, coalesce_key=None, cancelled=None, is_export=False
+    ):
+        queued_pdf.append((req, success, error or window.show_error))
+        return None
+
+    monkeypatch.setattr(window, "submit_pdf", fake_submit_pdf)
+
+    assert window.set_mode(MODE_PDF)
+    pdf_ws = window.pdf_workspace
+
+    # 1. Start opening Doc A; complete fingerprint + inspect, leaving Doc A's render + thumbs pending.
+    assert pdf_ws.open_pdf(doc_a, force=True)
+    controller.drain()
+    assert len(queued_pdf) == 1 and isinstance(queued_pdf[0][0], InspectPdfDetailedRequest)
+    inspect_req_a, on_ok_a, _ = queued_pdf.pop(0)
+    info_a = window.pdf_worker.inspect_pdf_detailed(doc_a)
+    on_ok_a(info_a)
+    sess_a = pdf_ws.session
+    assert sess_a is not None
+    pending_a = list(queued_pdf)
+    queued_pdf.clear()
+    assert any(isinstance(r, RenderEditorPageRequest) for r, _, _ in pending_a)
+    assert any(isinstance(r, ThumbnailBatchRequest) for r, _, _ in pending_a)
+
+    # 2. Replace with Doc B before Doc A's render completes, then complete Doc B cleanly.
+    assert pdf_ws.open_pdf(doc_b, force=True)
+    controller.drain()
+    assert len(queued_pdf) == 1 and isinstance(queued_pdf[0][0], InspectPdfDetailedRequest)
+    _, on_ok_b, _ = queued_pdf.pop(0)
+    on_ok_b(window.pdf_worker.inspect_pdf_detailed(doc_b))
+    sess_b = pdf_ws.session
+    assert sess_b is not None and sess_b.session_generation > sess_a.session_generation
+    for req, ok_cb, _ in queued_pdf:
+        if isinstance(req, ThumbnailBatchRequest):
+            ok_cb(
+                window.pdf_worker.render_thumbnail_batch(
+                    req.path, req.start_page, req.count, req.max_width, req.max_height
+                )
+            )
+        elif isinstance(req, RenderEditorPageRequest):
+            ok_cb(
+                window.pdf_worker.render_editor_page(
+                    req.path, req.page, scale=req.scale, extra_turns=req.extra_turns
+                )
+            )
+    queued_pdf.clear()
+    img_b = pdf_ws._page_images[(sess_b.pages[0].page_id, 0)]
+
+    # 3. Late success AND late error from Doc A must be completely ignored without modifying Doc B or alerting.
+    for req_a, ok_a, err_a in pending_a:
+        if isinstance(req_a, RenderEditorPageRequest):
+            stale_img = window.pdf_worker.render_editor_page(
+                req_a.path, req_a.page, scale=req_a.scale
+            )
+            ok_a(stale_img)
+            err_a("Устаревшая ошибка A")
+    assert pdf_ws.session is sess_b
+    assert not errors
+    assert pdf_ws._page_images[(sess_b.pages[0].page_id, 0)] is img_b
+
+    # 4. Mode switching while both Mode 1 and Mode 2 are dirty preserves state, zoom, selection, and Undo.
+    pdf_ws.canvas.zoom(1.4)
+    pdf_zoom = pdf_ws.canvas.zoom_factor
+    placed = pdf_ws.place_text_at(40.0, 40.0, text="Черновик B")
+    assert placed is not None and pdf_ws.is_dirty()
+    assert "* " in window.windowTitle()
+
+    assert window.set_mode(MODE_CARDS)
+    assert "front" in window.cards and window.is_cards_dirty()
+    assert window.set_mode(MODE_PDF)
+    assert pdf_ws.current_page_id == sess_b.pages[0].page_id
+    assert pdf_ws.canvas.zoom_factor == pytest.approx(pdf_zoom)
+    assert pdf_ws.canvas.selected_overlay_id == placed.id
+    assert pdf_ws.is_dirty()
+
+    # 5. Save cancellation and simulated export failure keep Mode 2 dirty and leave no output.
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: ("", ""))
+    assert pdf_ws.save_document(close_on_success=True)
+    controller.drain()
+    assert pdf_ws.is_dirty() and not window._closed
+
+    bad_target = tmp_path / "failed_save.pdf"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(bad_target), ""))
+    assert pdf_ws.save_document(close_on_success=True)
+    controller.complete_at(0)  # validate_sources passes -> queues do_export
+    assert len(controller.pending) == 1
+    controller.fail_at(0, "Сбой записи PDF")
+    assert errors and "Сбой записи PDF" in errors[-1]
+    assert pdf_ws.is_dirty() and not window._closed and not bad_target.exists()
+
+    window._discard_confirmed = True
+    window.close()

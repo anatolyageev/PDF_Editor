@@ -394,14 +394,40 @@ reported against commit `051d9b5` before proceeding to `T-02`:
   overflow/glyph/bounds rejection, lazy cache eviction, stale render freshness,
   coalesced async cancellation, source-changed errors, signature detection, and
   structure preservation.
-- Next ready task in [TASKS.md](TASKS.md): `T-11` (PDF Editor UI `ui/pdf_view.py`);
-  not started.
+### T-11 (2026-11-30)
+
+- Implemented Mode 2 PDF Editor UI in `src/cardprint/ui/pdf_view.py`
+  (`PdfEditorWidget`, `PdfPageCanvas`, `PdfOverlayItem`, `PdfUndoStack`), mounted
+  it as active Mode 2 (**«Редактор PDF»**) in `MainWindow`
+  (`src/cardprint/ui/window.py`), and added `check_text_overlay_fit` plus
+  `PdfSessionSnapshot` export support in `src/cardprint/pdf_editor.py`.
+- Supported capabilities verified in `tests/test_ui.py`: opening a PDF, lazy
+  thumbnail rail and page switching, zoom/fit/rotate, adding Cyrillic text
+  boxes, changing font family/alignment/size/opacity/color, moving and resizing
+  via handles, fit-error red dashed outlines, undo/redo, freshness-guarded
+  background open/render/save flows, unsaved-change prompts on document
+  replacement or mode switch, and saving to a new PDF without overwriting
+  protected originals.
+- Next ready task in [TASKS.md](TASKS.md): `T-12`; not started.
 
 ## Recorded implementation verification
 
-The following results were obtained **after completing `T-10` on 2026-11-30**
+The following results were obtained **after completing `T-11` on 2026-11-30**
 (Linux, Python **3.14.2**, `spawn` child process, Qt `offscreen`, PyMuPDF `1.28.2`;
 native Windows and macOS remain unverified):
+
+| Check | Result and scope |
+| --- | --- |
+| `uv run ruff check src tests scripts` | All checks passed (after final edit and formatting). |
+| `uv run ruff format --check src tests scripts` | 27 files already formatted (after final edit and formatting). |
+| `uv run pytest -q tests/test_ui.py` | **48 passed** (`33.88s`), Qt `offscreen` (after final edit and formatting). |
+| `uv run python -u -m pytest -v --durations=10` | **123 passed**, **1 warning** (`45.31s`), Qt `offscreen` (after final edit and formatting). |
+
+The full run showed the same pre-existing `PytestUnraisableExceptionWarning` on
+`BytesIO` finalization (`BufferError: Existing exports of data: object cannot be
+re-sized`); `scripts/gui_smoke.py` was not rerun for `T-11`.
+
+Previous `T-10` verification (`2026-11-30`):
 
 | Check | Result and scope |
 | --- | --- |
@@ -409,10 +435,6 @@ native Windows and macOS remain unverified):
 | `uv run ruff check src tests scripts` | All checks passed (after final edit and formatting). |
 | `uv run ruff format --check src tests scripts` | 26 files already formatted (after final edit and formatting). |
 | `uv run python -u -m pytest -v --durations=10` | **120 passed**, **1 warning** (`38.76s`), Qt `offscreen` (after final edit and formatting). |
-
-The full run showed the same pre-existing `PytestUnraisableExceptionWarning` on
-`BytesIO` finalization (`BufferError: Existing exports of data: object cannot be
-re-sized`); `gui_smoke.py` was not rerun for `T-10` because no UI module was changed.
 
 Previous `T-09` verification (2026-11-30):
 

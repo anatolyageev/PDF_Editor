@@ -712,14 +712,14 @@ class MainWindow(QMainWindow):
         self.cards_mode_button.setCheckable(True)
         self.cards_mode_button.setChecked(True)
         self.pdf_mode_button = self.button(
-            "Редактор PDF (в разработке)",
+            "Редактор PDF",
             lambda: self.set_mode(MODE_PDF),
             variant="segment",
-            tooltip="Режим «Редактор PDF» находится в разработке и будет доступен позже",
-            accessible_name="Режим: Редактор PDF (в разработке)",
+            tooltip="Открытие и редактирование локальных PDF-файлов",
+            accessible_name="Режим: Редактор PDF",
         )
         self.pdf_mode_button.setCheckable(True)
-        self.pdf_mode_button.setEnabled(False)
+        self.pdf_mode_button.setEnabled(True)
         self.mode_button_group = QButtonGroup(self)
         self.mode_button_group.setExclusive(True)
         self.mode_button_group.addButton(self.cards_mode_button, 0)
@@ -810,10 +810,13 @@ class MainWindow(QMainWindow):
         cards_page_layout.addWidget(splitter)
         self.workspace_stack.addWidget(self.cards_workspace_page)
         self.pdf_placeholder = PdfPlaceholderWorkspace(self)
-        self.pdf_workspace: PdfWorkspaceBase = self.pdf_placeholder
+        from .pdf_view import PdfEditorWidget
+
+        self.pdf_editor = PdfEditorWidget(self)
+        self.pdf_workspace: PdfWorkspaceBase = self.pdf_editor
         self.pdf_workspace.bind_host(self)
         self.pdf_workspace.stateChanged.connect(self._sync_active_workspace_chrome)
-        self.workspace_stack.addWidget(self.pdf_placeholder)
+        self.workspace_stack.addWidget(self.pdf_editor)
         self.workspace_stack.setCurrentIndex(0)
         outer.addWidget(self.workspace_stack, 1)
 
