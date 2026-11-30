@@ -165,9 +165,87 @@ class RenderPageRequest:
 
 
 @dataclass(frozen=True)
+class PdfPageGeometryInfo:
+    page_index: int
+    mediabox: tuple[float, float, float, float]
+    cropbox: tuple[float, float, float, float]
+    display_width_pt: float
+    display_height_pt: float
+    rotation: int
+
+
+@dataclass(frozen=True)
+class PdfDocumentCapabilities:
+    has_signatures: bool = False
+    has_xfa: bool = False
+    has_javascript: bool = False
+    has_portfolio: bool = False
+    has_forms: bool = False
+    is_encrypted: bool = False
+    can_modify: bool = True
+    warnings: tuple[str, ...] = ()
+    blocking_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class PdfDetailedInfo:
+    path: str
+    page_count: int
+    pages: tuple[PdfPageGeometryInfo, ...]
+    capabilities: PdfDocumentCapabilities
+
+
+@dataclass(frozen=True)
 class ValidatePdfRequest:
     path: str
     expected_pages: int | None = None
+    request_id: int = 0
+    session_id: int = 0
+    revision: int = 0
+
+
+@dataclass(frozen=True)
+class InspectPdfDetailedRequest:
+    path: str
+    request_id: int = 0
+    session_id: int = 0
+    revision: int = 0
+
+
+@dataclass(frozen=True)
+class RenderEditorPageRequest:
+    path: str
+    page: int
+    scale: float = 1.5
+    extra_turns: int = 0
+    request_id: int = 0
+    session_id: int = 0
+    revision: int = 0
+
+
+@dataclass(frozen=True)
+class TextOverlayInstruction:
+    page_index: int
+    x_pt: float
+    y_pt: float
+    width_pt: float
+    height_pt: float
+    text: str
+    font_family: str
+    font_size_pt: float
+    color_rgb: tuple[float, float, float]
+    align: int = 0
+    rotation_deg: int = 0
+    opacity: float = 1.0
+
+
+@dataclass(frozen=True)
+class ExportEditedPdfRequest:
+    source_path: str
+    output_path: str
+    page_rotations: tuple[tuple[int, int], ...] = ()
+    text_overlays: tuple[TextOverlayInstruction, ...] = ()
+    subset_fonts: bool = True
     request_id: int = 0
     session_id: int = 0
     revision: int = 0
@@ -209,6 +287,89 @@ def _validate_page_rect(rect: Any) -> None:
         raise ValueError("PDF содержит страницу с некорректным размером.")
 
 
+def _xref_present(doc: Any, key_path: str) -> bool:
+    try:
+        kind, value = doc.xref_get_key(doc.pdf_catalog(), key_path)
+        return kind != "null" and value != "null"
+    except Exception:
+        return False
+
+
+def _inspect_capabilities(pymupdf_mod: Any, doc: Any) -> PdfDocumentCapabilities:
+    has_signatures = False
+    try:
+        if int(doc.get_sigflags()) > 0:
+            has_signatures = True
+    except Exception:
+        pass
+
+    has_widget_js = False
+    for page in doc:
+        try:
+            widgets = list(page.widgets() or ())
+        except Exception:
+            widgets = []
+        for widget in widgets:
+            if getattr(widget, "field_type", None) == pymupdf_mod.PDF_WIDGET_TYPE_SIGNATURE:
+                has_signatures = True
+            for attr in (
+                "script",
+                "script_stroke",
+                "script_format",
+                "script_calc",
+                "script_change",
+            ):
+                if getattr(widget, attr, None):
+                    has_widget_js = True
+
+    has_xfa = _xref_present(doc, "AcroForm/XFA")
+    has_portfolio = _xref_present(doc, "Collection")
+    has_javascript = (
+        has_widget_js
+        or _xref_present(doc, "Names/JavaScript")
+        or _xref_present(doc, "OpenAction/JS")
+    )
+    has_forms = bool(getattr(doc, "is_form_pdf", False))
+    is_encrypted = bool(getattr(doc, "is_encrypted", False))
+    can_modify = True
+    if is_encrypted:
+        perms = int(getattr(doc, "permissions", 0))
+        can_modify = bool(perms & (pymupdf_mod.PDF_PERM_MODIFY | pymupdf_mod.PDF_PERM_ANNOTATE))
+
+    warnings: list[str] = []
+    if has_signatures:
+        warnings.append(
+            "Документ содержит поля или данные цифровой подписи: сохранение изменённой "
+            "копии может сделать существующую подпись недействительной (исходный файл "
+            "остаётся без изменений)."
+        )
+    if has_xfa:
+        warnings.append("Документ содержит XFA-формы; интерактивная логика XFA не поддерживается.")
+    if has_portfolio:
+        warnings.append(
+            "Документ является PDF-портфолио; вложенная коллекция может отображаться частично."
+        )
+    if has_javascript:
+        warnings.append(
+            "Скрипты JavaScript внутри PDF не выполняются и не запускаются при просмотре и сохранении."
+        )
+
+    blocking_reason = (
+        None if can_modify else "Права доступа PDF запрещают внесение изменений в этот документ."
+    )
+    return PdfDocumentCapabilities(
+        has_signatures=has_signatures,
+        has_xfa=has_xfa,
+        has_javascript=has_javascript,
+        has_portfolio=has_portfolio,
+        has_forms=has_forms,
+        is_encrypted=is_encrypted,
+        can_modify=can_modify,
+        warnings=tuple(warnings),
+        blocking_reason=blocking_reason,
+    )
+
+
 def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
     if isinstance(req, InspectPdfRequest):
         with _open_pdf_in_worker(pymupdf_mod, req.path) as doc:
@@ -217,6 +378,25 @@ def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
                 _validate_page_rect(page.rect)
                 sizes.append((float(page.rect.width), float(page.rect.height)))
             return PdfInfo(req.path, doc.page_count, tuple(sizes))
+
+    if isinstance(req, InspectPdfDetailedRequest):
+        with _open_pdf_in_worker(pymupdf_mod, req.path) as doc:
+            pages: list[PdfPageGeometryInfo] = []
+            for idx, page in enumerate(doc):
+                _validate_page_rect(page.rect)
+                _validate_page_rect(page.cropbox)
+                pages.append(
+                    PdfPageGeometryInfo(
+                        page_index=idx,
+                        mediabox=tuple(float(v) for v in page.mediabox),
+                        cropbox=tuple(float(v) for v in page.cropbox),
+                        display_width_pt=float(page.rect.width),
+                        display_height_pt=float(page.rect.height),
+                        rotation=int(page.rotation) % 360,
+                    )
+                )
+            caps = _inspect_capabilities(pymupdf_mod, doc)
+            return PdfDetailedInfo(req.path, doc.page_count, tuple(pages), caps)
 
     if isinstance(req, ThumbnailBatchRequest):
         if req.start_page < 0 or req.count <= 0:
@@ -256,6 +436,119 @@ def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
             if min(pix.width, pix.height) < 4:
                 raise ValueError("Изображение слишком маленькое для выделения карточки.")
             return RenderedImage(pix.width, pix.height, bytes(pix.samples))
+
+    if isinstance(req, RenderEditorPageRequest):
+        if not isfinite(req.scale) or req.scale <= 0:
+            raise ValueError("Масштаб рендеринга страницы должен быть положительным.")
+        with _open_pdf_in_worker(pymupdf_mod, req.path) as doc:
+            if not (0 <= req.page < doc.page_count):
+                raise ValueError("Указанная страница PDF отсутствует.")
+            page = doc[req.page]
+            turns = int(req.extra_turns) % 4
+            if turns:
+                page.set_rotation((int(page.rotation) + turns * 90) % 360)
+            _validate_page_rect(page.rect)
+            if page.rect.width * page.rect.height * (float(req.scale) ** 2) > MAX_PIXELS:
+                raise ValueError(
+                    "Страница слишком велика для выбранного масштаба рендеринга (более 80 Мп)."
+                )
+            pix = page.get_pixmap(
+                matrix=pymupdf_mod.Matrix(float(req.scale), float(req.scale)),
+                colorspace=pymupdf_mod.csRGB,
+                alpha=False,
+            )
+            if pix.width * pix.height > MAX_PIXELS:
+                raise ValueError(
+                    "Страница слишком велика для выбранного масштаба рендеринга (более 80 Мп)."
+                )
+            if min(pix.width, pix.height) < 1:
+                raise ValueError("Не удалось отрендерить страницу PDF.")
+            return RenderedImage(pix.width, pix.height, bytes(pix.samples))
+
+    if isinstance(req, ExportEditedPdfRequest):
+        from .fonts import get_font_bytes, validate_text_glyphs
+
+        inserted_fonts: dict[tuple[int, str], str] = {}
+        expected_tokens_by_page: dict[int, list[str]] = {}
+
+        with _open_pdf_in_worker(pymupdf_mod, req.source_path) as doc:
+            caps = _inspect_capabilities(pymupdf_mod, doc)
+            if caps.blocking_reason is not None:
+                raise ValueError(caps.blocking_reason)
+
+            for page_idx, turns in req.page_rotations:
+                if not (0 <= page_idx < doc.page_count):
+                    raise ValueError("Указанная страница PDF отсутствует.")
+                extra = int(turns) % 4
+                if extra:
+                    page = doc[page_idx]
+                    page.set_rotation((int(page.rotation) + extra * 90) % 360)
+
+            for ov in req.text_overlays:
+                if not (0 <= ov.page_index < doc.page_count):
+                    raise ValueError("Указанная страница PDF отсутствует.")
+                vals = (ov.x_pt, ov.y_pt, ov.width_pt, ov.height_pt, ov.font_size_pt, ov.opacity)
+                if any(not isfinite(v) for v in vals) or ov.width_pt <= 0 or ov.height_pt <= 0:
+                    raise ValueError("Текстовый блок содержит некорректные размеры или координаты.")
+                if ov.font_size_pt <= 0 or not (0.0 < ov.opacity <= 1.0):
+                    raise ValueError("Некорректный размер или прозрачность шрифта.")
+                validate_text_glyphs(ov.text, ov.font_family)
+
+                page = doc[ov.page_index]
+                font_key = inserted_fonts.get((ov.page_index, ov.font_family))
+                if font_key is None:
+                    font_key = f"cp_{ov.font_family}"
+                    page.insert_font(fontname=font_key, fontbuffer=get_font_bytes(ov.font_family))
+                    inserted_fonts[(ov.page_index, ov.font_family)] = font_key
+
+                rect = pymupdf_mod.Rect(
+                    float(ov.x_pt),
+                    float(ov.y_pt),
+                    float(ov.x_pt) + float(ov.width_pt),
+                    float(ov.y_pt) + float(ov.height_pt),
+                )
+                rc = page.insert_textbox(
+                    rect,
+                    ov.text,
+                    fontname=font_key,
+                    fontsize=float(ov.font_size_pt),
+                    color=ov.color_rgb,
+                    align=int(ov.align),
+                    rotate=int(ov.rotation_deg) % 360,
+                    fill_opacity=float(ov.opacity),
+                    stroke_opacity=float(ov.opacity),
+                    overlay=True,
+                )
+                if not isfinite(rc) or rc < 0:
+                    raise ValueError(
+                        f"Текст не помещается в выбранную область на странице {ov.page_index + 1}. "
+                        "Увеличьте рамку или уменьшите размер шрифта."
+                    )
+                tokens = " ".join(ov.text.split()).split()
+                if tokens:
+                    expected_tokens_by_page.setdefault(ov.page_index, []).extend(tokens)
+
+            if req.subset_fonts and req.text_overlays:
+                doc.subset_fonts()
+
+            expected_pages = doc.page_count
+            doc.save(req.output_path, garbage=3, deflate=True)
+
+        with _open_pdf_in_worker(pymupdf_mod, req.output_path) as reopened:
+            if reopened.page_count != expected_pages:
+                raise ValueError("Сохраняемый PDF не прошёл проверку количества страниц.")
+            sizes = []
+            for idx, page in enumerate(reopened):
+                _validate_page_rect(page.rect)
+                sizes.append((float(page.rect.width), float(page.rect.height)))
+                tokens = expected_tokens_by_page.get(idx)
+                if tokens:
+                    normalized = " ".join(page.get_text().split())
+                    if any(tok not in normalized for tok in tokens):
+                        raise ValueError(
+                            f"Проверка экспорта не подтвердила наличие добавленного текста на странице {idx + 1}."
+                        )
+            return PdfInfo(req.output_path, reopened.page_count, tuple(sizes))
 
     if isinstance(req, ValidatePdfRequest):
         with _open_pdf_in_worker(pymupdf_mod, req.path) as doc:
@@ -593,6 +886,14 @@ class PdfWorkerClient:
                 return None
             return self.display_cache.get((file_key, req.page, float(req.dpi)))
 
+        if isinstance(req, RenderEditorPageRequest):
+            file_key = self._file_key(req.path)
+            if file_key is None:
+                return None
+            return self.display_cache.get(
+                ("editor", file_key, req.page, round(float(req.scale), 6), int(req.extra_turns) % 4)
+            )
+
         if isinstance(req, ThumbnailBatchRequest):
             file_key = self._file_key(req.path)
             if file_key is None or req.start_page < 0 or req.count <= 0:
@@ -617,14 +918,32 @@ class PdfWorkerClient:
         return None
 
     def _store_cache(self, req: Any, payload: Any) -> None:
-        file_key = self._file_key(req.path)
+        path = getattr(req, "path", None)
+        if not path:
+            return
+        file_key = self._file_key(path)
         if file_key is None:
             return
         if isinstance(req, InspectPdfRequest) and isinstance(payload, PdfInfo):
             with self._lock:
                 self._pdf_page_counts[file_key] = payload.page_count
+        elif isinstance(req, InspectPdfDetailedRequest) and isinstance(payload, PdfDetailedInfo):
+            with self._lock:
+                self._pdf_page_counts[file_key] = payload.page_count
         elif isinstance(req, RenderPageRequest) and isinstance(payload, RenderedImage):
             self.display_cache.put((file_key, req.page, float(req.dpi)), payload, payload.nbytes)
+        elif isinstance(req, RenderEditorPageRequest) and isinstance(payload, RenderedImage):
+            self.display_cache.put(
+                (
+                    "editor",
+                    file_key,
+                    req.page,
+                    round(float(req.scale), 6),
+                    int(req.extra_turns) % 4,
+                ),
+                payload,
+                payload.nbytes,
+            )
         elif isinstance(req, ThumbnailBatchRequest) and isinstance(payload, ThumbnailBatchResult):
             with self._lock:
                 self._pdf_page_counts[file_key] = payload.total_pages
@@ -728,6 +1047,41 @@ class PdfWorkerClient:
             ValidatePdfRequest(resolved, expected_pages=expected_pages),
             is_export=True,
         ).result()
+
+    def inspect_pdf_detailed(
+        self, path: str | Path, *, session_id: int = 0, revision: int = 0
+    ) -> PdfDetailedInfo:
+        resolved = str(Path(path).resolve())
+        return self.submit(
+            InspectPdfDetailedRequest(resolved, session_id=session_id, revision=revision)
+        ).result()
+
+    def render_editor_page(
+        self,
+        path: str | Path,
+        page: int,
+        *,
+        scale: float = 1.5,
+        extra_turns: int = 0,
+        session_id: int = 0,
+        revision: int = 0,
+        coalesce_key: Any = None,
+    ) -> RenderedImage:
+        resolved = str(Path(path).resolve())
+        return self.submit(
+            RenderEditorPageRequest(
+                resolved,
+                page,
+                scale=scale,
+                extra_turns=extra_turns,
+                session_id=session_id,
+                revision=revision,
+            ),
+            coalesce_key=coalesce_key,
+        ).result()
+
+    def export_edited_pdf(self, request: ExportEditedPdfRequest) -> PdfInfo:
+        return self.submit(request, is_export=True).result()
 
     def shutdown(self, *, timeout: float = 5.0) -> None:
         cancelled_items: list[_QueuedItem] = []

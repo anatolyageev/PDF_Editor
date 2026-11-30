@@ -54,7 +54,7 @@ This backlog breaks down the planned v0.2+ design improvements and PDF writing/e
 | `T-07` | M2 · Text on A4 | Add Cyrillic TTF font resolver (`fonts.py`), `TextAnnotation`, and shared text export | `DONE` | `T-01`, `T-19` |
 | `T-08` | M2 · Text on A4 | Add interactive A4 text & watermark editing UI with presets and Undo/Redo | `DONE` | `T-05`, `T-06`, `T-07` |
 | `T-09` | M3 · PDF Editor Mode | Add dual-mode workspace shell using shared save guards | `DONE` | `T-02`, `T-20`, `T-21` |
-| `T-10` | M3 · PDF Editor Mode | Implement PDF Editor core engine (`pdf_editor.py`) for vector Cyrillic text | `TODO` | `T-07`, `T-09`, `T-19` |
+| `T-10` | M3 · PDF Editor Mode | Implement PDF Editor core engine (`pdf_editor.py`) for vector Cyrillic text | `DONE` | `T-07`, `T-09`, `T-19` |
 | `T-11` | M3 · PDF Editor Mode | Implement PDF Editor UI (`ui/pdf_view.py`) for viewing, writing text, and saving PDFs | `TODO` | `T-10`, `T-05`, `T-20` |
 | `T-12` | M3 · PDF Editor Mode | Add PDF whiteout boxes, quick stamps (`✓`, `✕`, date), and ink/PNG signatures | `TODO` | `T-11` |
 | `T-13` | M3 · PDF Editor Mode | Add interactive PDF form (`AcroForm`) field detection, editing, and export | `TODO` | `T-11` |
@@ -329,7 +329,7 @@ This backlog breaks down the planned v0.2+ design improvements and PDF writing/e
 
 ### `T-10`: Implement PDF Editor core engine (`pdf_editor.py`) for vector Cyrillic text
 
-- **Status:** `TODO`
+- **Status:** `DONE` (2026-11-30)
 - **Depends on:** `T-07`, `T-09`, `T-19`
 - **Goal:** Create the pure-Python (no Qt) PDF editing session engine using PyMuPDF to load multi-page PDFs, render pages lazily, and export vector Cyrillic text overlays cleanly to a new file.
 - **Target files:**

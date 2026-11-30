@@ -365,13 +365,56 @@ reported against commit `051d9b5` before proceeding to `T-02`:
   routing across mode switches, bidirectional original protection, overwrite
   confirmation, and single-/dual-workspace dirty close guards.
 - Next ready task in [TASKS.md](TASKS.md): `T-10` (PDF Editor core engine
-  `pdf_editor.py`); not started.
+  `pdf_editor.py`).
+
+### `T-10` (2026-11-30) — PDF Editor core engine (`pdf_editor.py`) for vector Cyrillic text
+
+- Extended `src/cardprint/pdf_worker.py` (still free of `PySide6` and top-level
+  `pymupdf` imports) with `InspectPdfDetailedRequest`, `RenderEditorPageRequest`,
+  `ExportEditedPdfRequest`, `PdfPageGeometryInfo`, `PdfDocumentCapabilities`,
+  `PdfDetailedInfo`, and `TextOverlayInstruction`, plus worker-side display cache
+  keying `(file_key, page, scale, extra_turns % 4)`, pixel-budget enforcement
+  (`80 MP`), capability/limitation inspection (digital signatures, XFA, JavaScript,
+  portfolios, owner permissions), TTF embedding/subsetting (`doc.subset_fonts()`),
+  and post-save reopened PDF verification.
+- Created pure-Python `src/cardprint/pdf_editor.py` (no `PySide6` or `pymupdf`
+  imports):
+  - `PdfPageCoordinateAdapter` mapping unrotated CropBox-relative PDF points to/from
+    display space, scaled pixmap space, viewport `ViewTransform` coordinates, and raw
+    MediaBox coordinates across `/Rotate` `0°`/`90°`/`180°`/`270°` and nonzero
+    CropBox/MediaBox origins.
+  - Immutable `PdfSource`, `PdfTextOverlay`, `PdfPageState`, `PdfSessionSnapshot`,
+    `RenderResult`, `create_upright_text_overlay`, `validate_overlay_for_page`,
+    `PdfDocumentSession`, and `export_edited_pdf` (overlay-only export preserving
+    links, annotations, form widgets, TOC outlines, and embedded attachments via shared
+    `OriginalGuard` and `atomic_write_file`).
+- Added `tests/test_pdf_editor.py` covering Qt/PyMuPDF-free imports, multi-page
+  vector Cyrillic/Ukrainian font-subsetting export, original & alias protection,
+  `0°`/`90°`/`180°`/`270°` rotated + nonzero CropBox/MediaBox ink alignment,
+  overflow/glyph/bounds rejection, lazy cache eviction, stale render freshness,
+  coalesced async cancellation, source-changed errors, signature detection, and
+  structure preservation.
+- Next ready task in [TASKS.md](TASKS.md): `T-11` (PDF Editor UI `ui/pdf_view.py`);
+  not started.
 
 ## Recorded implementation verification
 
-The following results were obtained **after completing `T-09` on 2026-11-30**
-(Linux, Python **3.14.2**, `spawn` child process, Qt `offscreen`; native Windows
-and macOS remain unverified):
+The following results were obtained **after completing `T-10` on 2026-11-30**
+(Linux, Python **3.14.2**, `spawn` child process, Qt `offscreen`, PyMuPDF `1.28.2`;
+native Windows and macOS remain unverified):
+
+| Check | Result and scope |
+| --- | --- |
+| `uv run python -u -m pytest -v tests/test_pdf_editor.py tests/test_pdf_worker.py` | **13 passed**, **1 warning** (`7.58s`) (prior to `ruff check --fix` import sorting). |
+| `uv run ruff check src tests scripts` | All checks passed (after final edit and formatting). |
+| `uv run ruff format --check src tests scripts` | 26 files already formatted (after final edit and formatting). |
+| `uv run python -u -m pytest -v --durations=10` | **120 passed**, **1 warning** (`38.76s`), Qt `offscreen` (after final edit and formatting). |
+
+The full run showed the same pre-existing `PytestUnraisableExceptionWarning` on
+`BytesIO` finalization (`BufferError: Existing exports of data: object cannot be
+re-sized`); `gui_smoke.py` was not rerun for `T-10` because no UI module was changed.
+
+Previous `T-09` verification (2026-11-30):
 
 | Check | Result and scope |
 | --- | --- |

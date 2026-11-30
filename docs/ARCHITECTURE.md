@@ -19,7 +19,8 @@ entry point calls `cardprint.app:main`. The project uses a `src/` layout and Hat
 | File | Responsibility |
 | --- | --- |
 | [app.py](../src/cardprint/app.py) | QApplication, `multiprocessing.freeze_support()`, Russian locale, Fusion style, persisted Light/Dark theme startup, Wayland selection when its socket is available, and MainWindow startup. |
-| [pdf_worker.py](../src/cardprint/pdf_worker.py) | Single spawned PyMuPDF child process, serializable IPC requests/results, request coalescing, crash recovery, and byte-bounded `ByteLRUCache` (32 MiB thumbnails / 128 MiB display pages). No Qt dependency. |
+| [pdf_worker.py](../src/cardprint/pdf_worker.py) | Single spawned PyMuPDF child process, serializable IPC requests/results (discovery, page rendering, PDF editor inspection/render/overlay export), request coalescing, crash recovery, and byte-bounded `ByteLRUCache` (32 MiB thumbnails / 128 MiB display pages). No Qt dependency or top-level PyMuPDF import. |
+| [pdf_editor.py](../src/cardprint/pdf_editor.py) | Pure-Python PDF Editor session model (`PdfDocumentSession`, `PdfPageState`, `PdfTextOverlay`), `PdfPageCoordinateAdapter` (unrotated CropBox points ↔ display/pixmap/viewport/MediaBox), lazy render freshness, and `export_edited_pdf` via `pdf_worker` + `atomic_write_file`. No Qt or PyMuPDF dependency. |
 | [imaging.py](../src/cardprint/imaging.py) | Source, import, EXIF, batched PDF discovery via `pdf_worker`, pixel loading, contour detection, rotation, perspective correction, and white rounded corners. No Qt or top-level PyMuPDF dependency. |
 | [geometry.py](../src/cardprint/geometry.py) | ViewTransform, Quad, corner validation, CardSize, Layout, Placement, arrange, position_group, safe millimetre crop-mark segments, and `TextAnnotation`/`TextLayout` models. Independent of the UI. |
 | [fonts.py](../src/cardprint/fonts.py) | Packaged Cyrillic TrueType resolver (`assets/fonts/`), cmap glyph validation, thread-safe ReportLab TTF registration, Pillow font loader, and shared `TextLayout` engine. No Qt or PyMuPDF dependency. |
@@ -267,9 +268,9 @@ checkpoint clears the dirty indicator.
 | New export format | export.py → physical dimensions, resolution, white background, existing-file preservation; protect originals in the calling interface. |
 | Session persistence or Undo/Redo | Not implemented. Requires explicit state modeling; store operation parameters rather than a chain of repeatedly recompressed images. |
 
-Tests by area: `tests/test_geometry.py`, `tests/test_model.py`, `tests/test_pdf_worker.py`,
-`tests/test_imaging.py`, `tests/test_export.py`, `tests/test_ui.py`. Fixtures in
-`tests/conftest.py` are artificial.
+Tests by area: `tests/test_geometry.py`, `tests/test_model.py`, `tests/test_fonts.py`,
+`tests/test_pdf_worker.py`, `tests/test_pdf_editor.py`, `tests/test_imaging.py`,
+`tests/test_export.py`, `tests/test_ui.py`. Fixtures in `tests/conftest.py` are artificial.
 
 ## Environment details
 
