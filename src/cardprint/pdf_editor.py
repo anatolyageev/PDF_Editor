@@ -35,10 +35,12 @@ from .geometry import (
 from .pdf_worker import (
     DEFAULT_THUMBNAIL_BATCH_SIZE,
     ExportEditedPdfRequest,
+    FormFieldUpdateInstruction,
     ImageOverlayInstruction,
     InkOverlayInstruction,
     PdfDetailedInfo,
     PdfDocumentCapabilities,
+    PdfFormFieldInfo,
     PdfOverlayInstruction,
     PdfPageGeometryInfo,
     PdfRequestHandle,
@@ -587,6 +589,104 @@ def ordered_page_overlays(
 
 
 @dataclass(frozen=True)
+class PdfFormFieldState:
+    """Immutable AcroForm widget state keyed by source, page, widget xref, and group identity."""
+
+    field_id: str
+    field_group_id: str
+    source_id: str
+    original_page_index: int
+    widget_xref: int
+    widget_index: int
+    parent_xref: int | None
+    field_name: str
+    field_label: str
+    field_kind: str
+    x_pt: float
+    y_pt: float
+    width_pt: float
+    height_pt: float
+    value: str
+    initial_value: str
+    on_state: str | None = None
+    off_state: str = "Off"
+    export_states: tuple[str, ...] = ()
+    choice_values: tuple[str, ...] = ()
+    field_flags: int = 0
+    is_read_only: bool = False
+    is_multiline: bool = False
+    has_javascript: bool = False
+    is_calculated: bool = False
+    text_fontsize: float = 0.0
+    editable: bool = False
+    read_only_reason: str | None = None
+
+    @property
+    def is_checked(self) -> bool:
+        return self.field_kind == "checkbox" and self.value != self.off_state and bool(self.value)
+
+    @property
+    def is_modified(self) -> bool:
+        return self.value != self.initial_value
+
+    @property
+    def display_title(self) -> str:
+        return self.field_label.strip() or self.field_name
+
+
+def build_page_form_fields(
+    source_id: str,
+    page_index: int,
+    raw_fields: tuple[PdfFormFieldInfo, ...],
+) -> tuple[PdfFormFieldState, ...]:
+    """Convert worker-inspected AcroForm widgets on ``page_index`` into immutable states."""
+    result: list[PdfFormFieldState] = []
+    for raw in raw_fields:
+        if raw.page_index != page_index:
+            continue
+        w_suffix = f"w{raw.widget_xref}" if raw.widget_xref > 0 else f"i{raw.widget_index}"
+        field_id = f"{source_id}:p{page_index}:{w_suffix}"
+        if raw.parent_xref is not None:
+            group_id = f"{source_id}:grp-{raw.parent_xref}"
+        else:
+            group_id = f"{source_id}:p{page_index}-{w_suffix}"
+        x0, y0, x1, y1 = raw.rect_pt
+        result.append(
+            PdfFormFieldState(
+                field_id=field_id,
+                field_group_id=group_id,
+                source_id=source_id,
+                original_page_index=page_index,
+                widget_xref=raw.widget_xref,
+                widget_index=raw.widget_index,
+                parent_xref=raw.parent_xref,
+                field_name=raw.field_name,
+                field_label=raw.field_label,
+                field_kind=raw.field_kind,
+                x_pt=float(x0),
+                y_pt=float(y0),
+                width_pt=float(x1 - x0),
+                height_pt=float(y1 - y0),
+                value=raw.initial_value,
+                initial_value=raw.initial_value,
+                on_state=raw.on_state,
+                off_state=raw.off_state,
+                export_states=raw.export_states,
+                choice_values=raw.choice_values,
+                field_flags=raw.field_flags,
+                is_read_only=raw.is_read_only,
+                is_multiline=raw.is_multiline,
+                has_javascript=raw.has_javascript,
+                is_calculated=raw.is_calculated,
+                text_fontsize=raw.text_fontsize,
+                editable=raw.editable,
+                read_only_reason=raw.read_only_reason,
+            )
+        )
+    return tuple(result)
+
+
+@dataclass(frozen=True)
 class PdfSource:
     """Registered local PDF source with fingerprint and inspected limitations."""
 
@@ -599,7 +699,7 @@ class PdfSource:
 
 @dataclass(frozen=True)
 class PdfPageState:
-    """Immutable page state carrying stable ID, rotation offset, and unrotated overlays."""
+    """Immutable page state carrying stable ID, rotation offset, overlays, and form fields."""
 
     page_id: str
     source_id: str
@@ -607,6 +707,7 @@ class PdfPageState:
     geometry: PdfPageGeometryInfo
     extra_turns: int = 0
     overlays: tuple[PdfOverlay, ...] = ()
+    form_fields: tuple[PdfFormFieldState, ...] = ()
 
     @property
     def adapter(self) -> PdfPageCoordinateAdapter:
@@ -1002,6 +1103,9 @@ class PdfDocumentSession:
                 geometry=page_info,
                 extra_turns=0,
                 overlays=(),
+                form_fields=build_page_form_fields(
+                    source_id, page_info.page_index, info.form_fields
+                ),
             )
             for page_info in info.pages
         ]
@@ -1113,6 +1217,76 @@ class PdfDocumentSession:
 
     def remove_text_overlay(self, page_id: str, overlay_id: str) -> PdfPageState:
         return self.remove_overlay(page_id, overlay_id)
+
+    def get_form_field(self, field_id: str) -> tuple[PdfPageState, PdfFormFieldState]:
+        for page in self._pages:
+            for field in page.form_fields:
+                if field.field_id == field_id:
+                    return page, field
+        raise KeyError(f"Поле формы {field_id!r} не найдено в документе.")
+
+    def linked_form_field_count(self, field_id: str) -> int:
+        _, target = self.get_form_field(field_id)
+        return sum(
+            1
+            for page in self._pages
+            for field in page.form_fields
+            if field.source_id == target.source_id and field.field_group_id == target.field_group_id
+        )
+
+    def set_form_field_value(self, field_id: str, value: str) -> PdfPageState:
+        target_page, target = self.get_form_field(field_id)
+        if not target.editable:
+            raise ValueError(
+                target.read_only_reason
+                or f"Поле «{target.display_title}» открыто только для чтения."
+            )
+        if not isinstance(value, str):
+            raise ValueError(f"Значение поля «{target.display_title}» должно быть строкой.")
+        if target.field_kind == "checkbox":
+            allowed = {target.off_state}
+            if target.on_state:
+                allowed.add(target.on_state)
+            if value not in allowed:
+                raise ValueError(
+                    f"Недопустимое состояние флажка «{target.display_title}»: {value!r}."
+                )
+        elif target.field_kind != "text":
+            raise ValueError(f"Редактирование поля «{target.display_title}» не поддерживается.")
+
+        changed = False
+        target_idx = self._find_page_index(target_page.page_id)
+        for idx, page in enumerate(self._pages):
+            new_fields: list[PdfFormFieldState] = []
+            page_changed = False
+            for field in page.form_fields:
+                if (
+                    field.source_id == target.source_id
+                    and field.field_group_id == target.field_group_id
+                ):
+                    if field.value != value:
+                        page_changed = True
+                        changed = True
+                    new_fields.append(replace(field, value=value))
+                else:
+                    new_fields.append(field)
+            if page_changed:
+                self._pages[idx] = replace(page, form_fields=tuple(new_fields))
+        if changed:
+            self.revision += 1
+        return self._pages[target_idx]
+
+    def toggle_checkbox_field(self, field_id: str) -> PdfPageState:
+        _, target = self.get_form_field(field_id)
+        if target.field_kind != "checkbox":
+            raise ValueError(f"Поле «{target.display_title}» не является флажком.")
+        if not target.editable or not target.on_state:
+            raise ValueError(
+                target.read_only_reason
+                or f"Флажок «{target.display_title}» открыт только для чтения."
+            )
+        next_val = target.off_state if target.is_checked else target.on_state
+        return self.set_form_field_value(field_id, next_val)
 
     def rotate_page(self, page_id: str, turns: int = 1) -> PdfPageState:
         idx = self._find_page_index(page_id)
@@ -1288,9 +1462,24 @@ def export_edited_pdf(
 
     page_rotations: list[tuple[int, int]] = []
     overlay_instructions: list[PdfOverlayInstruction] = []
+    form_updates: list[FormFieldUpdateInstruction] = []
     for page in snap.pages:
         if page.extra_turns % 4:
             page_rotations.append((page.original_page_index, page.extra_turns % 4))
+        for field in page.form_fields:
+            if not field.editable or not field.is_modified:
+                continue
+            form_updates.append(
+                FormFieldUpdateInstruction(
+                    page_index=page.original_page_index,
+                    widget_xref=field.widget_xref,
+                    field_name=field.field_name,
+                    field_kind=field.field_kind,
+                    value=field.value,
+                    on_state=field.on_state,
+                    off_state=field.off_state,
+                )
+            )
         for ov in ordered_page_overlays(page.overlays):
             validate_overlay_for_page(ov, page)
             if isinstance(ov, PdfImageOverlay):
@@ -1375,6 +1564,7 @@ def export_edited_pdf(
                 output_path=str(staging_path),
                 page_rotations=tuple(page_rotations),
                 overlays=tuple(overlay_instructions),
+                form_updates=tuple(form_updates),
                 subset_fonts=bool(subset_fonts),
                 session_id=snap.session_generation,
                 revision=snap.revision,

@@ -13,6 +13,7 @@ import collections
 import concurrent.futures
 import multiprocessing
 import os
+import re
 import threading
 from dataclasses import dataclass, replace
 from io import BytesIO
@@ -189,11 +190,37 @@ class PdfDocumentCapabilities:
 
 
 @dataclass(frozen=True)
+class PdfFormFieldInfo:
+    page_index: int
+    widget_xref: int
+    widget_index: int
+    parent_xref: int | None
+    field_name: str
+    field_label: str
+    field_kind: str
+    rect_pt: tuple[float, float, float, float]
+    initial_value: str
+    on_state: str | None = None
+    off_state: str = "Off"
+    export_states: tuple[str, ...] = ()
+    choice_values: tuple[str, ...] = ()
+    field_flags: int = 0
+    is_read_only: bool = False
+    is_multiline: bool = False
+    has_javascript: bool = False
+    is_calculated: bool = False
+    text_fontsize: float = 0.0
+    editable: bool = False
+    read_only_reason: str | None = None
+
+
+@dataclass(frozen=True)
 class PdfDetailedInfo:
     path: str
     page_count: int
     pages: tuple[PdfPageGeometryInfo, ...]
     capabilities: PdfDocumentCapabilities
+    form_fields: tuple[PdfFormFieldInfo, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -296,12 +323,24 @@ PdfOverlayInstruction = (
 
 
 @dataclass(frozen=True)
+class FormFieldUpdateInstruction:
+    page_index: int
+    widget_xref: int
+    field_name: str
+    field_kind: str
+    value: str
+    on_state: str | None = None
+    off_state: str = "Off"
+
+
+@dataclass(frozen=True)
 class ExportEditedPdfRequest:
     source_path: str
     output_path: str
     page_rotations: tuple[tuple[int, int], ...] = ()
     text_overlays: tuple[TextOverlayInstruction, ...] = ()
     overlays: tuple[PdfOverlayInstruction, ...] = ()
+    form_updates: tuple[FormFieldUpdateInstruction, ...] = ()
     subset_fonts: bool = True
     request_id: int = 0
     session_id: int = 0
@@ -352,6 +391,56 @@ def _xref_present(doc: Any, key_path: str) -> bool:
         return False
 
 
+def _acroform_co_xrefs(doc: Any) -> set[int]:
+    try:
+        kind, value = doc.xref_get_key(doc.pdf_catalog(), "AcroForm/CO")
+        if kind == "null" or not value or value == "null":
+            return set()
+        return {int(match) for match in re.findall(r"(\d+)\s+0\s+R", str(value))}
+    except Exception:
+        return set()
+
+
+def _widget_parent_xref(doc: Any, widget_xref: int) -> int | None:
+    try:
+        kind, val = doc.xref_get_key(widget_xref, "Parent")
+        if kind == "xref" and val:
+            return int(str(val).split()[0])
+    except Exception:
+        pass
+    return None
+
+
+def _widget_kind_name(pymupdf_mod: Any, field_type: int) -> str:
+    if field_type == pymupdf_mod.PDF_WIDGET_TYPE_TEXT:
+        return "text"
+    if field_type == pymupdf_mod.PDF_WIDGET_TYPE_CHECKBOX:
+        return "checkbox"
+    if field_type == pymupdf_mod.PDF_WIDGET_TYPE_RADIOBUTTON:
+        return "radio"
+    if field_type == pymupdf_mod.PDF_WIDGET_TYPE_COMBOBOX:
+        return "combobox"
+    if field_type == pymupdf_mod.PDF_WIDGET_TYPE_LISTBOX:
+        return "listbox"
+    if field_type == pymupdf_mod.PDF_WIDGET_TYPE_SIGNATURE:
+        return "signature"
+    if field_type == pymupdf_mod.PDF_WIDGET_TYPE_BUTTON:
+        return "button"
+    return "unknown"
+
+
+def _normalize_widget_value(raw_val: Any, kind: str, on_state: str | None) -> str:
+    if kind == "checkbox":
+        if raw_val is True:
+            return on_state or "Yes"
+        if raw_val is False or raw_val is None or raw_val == "":
+            return "Off"
+        return str(raw_val)
+    if raw_val is None:
+        return ""
+    return str(raw_val)
+
+
 def _inspect_capabilities(pymupdf_mod: Any, doc: Any) -> PdfDocumentCapabilities:
     has_signatures = False
     try:
@@ -360,8 +449,11 @@ def _inspect_capabilities(pymupdf_mod: Any, doc: Any) -> PdfDocumentCapabilities
     except Exception:
         pass
 
+    co_xrefs = _acroform_co_xrefs(doc)
     has_widget_js = False
-    for page in doc:
+    has_calc = bool(co_xrefs)
+    for page_idx in range(doc.page_count):
+        page = doc[page_idx]
         try:
             widgets = list(page.widgets() or ())
         except Exception:
@@ -369,6 +461,8 @@ def _inspect_capabilities(pymupdf_mod: Any, doc: Any) -> PdfDocumentCapabilities
         for widget in widgets:
             if getattr(widget, "field_type", None) == pymupdf_mod.PDF_WIDGET_TYPE_SIGNATURE:
                 has_signatures = True
+            if getattr(widget, "script_calc", None):
+                has_calc = True
             for attr in (
                 "script",
                 "script_stroke",
@@ -406,9 +500,9 @@ def _inspect_capabilities(pymupdf_mod: Any, doc: Any) -> PdfDocumentCapabilities
         warnings.append(
             "Документ является PDF-портфолио; вложенная коллекция может отображаться частично."
         )
-    if has_javascript:
+    if has_javascript or has_calc:
         warnings.append(
-            "Скрипты JavaScript внутри PDF не выполняются и не запускаются при просмотре и сохранении."
+            "Скрипты JavaScript и вычисляемые поля внутри PDF не выполняются и не запускаются при просмотре и сохранении."
         )
 
     blocking_reason = (
@@ -425,6 +519,141 @@ def _inspect_capabilities(pymupdf_mod: Any, doc: Any) -> PdfDocumentCapabilities
         warnings=tuple(warnings),
         blocking_reason=blocking_reason,
     )
+
+
+def _widget_edit_policy(
+    *,
+    caps: PdfDocumentCapabilities,
+    field_kind: str,
+    is_read_only: bool,
+    is_calculated: bool,
+    has_javascript: bool,
+    on_state: str | None,
+) -> tuple[bool, str | None]:
+    if caps.has_xfa:
+        return False, "Поля XFA-форм открыты только для чтения и не изменяются."
+    if field_kind == "signature":
+        return False, "Поле цифровой подписи открыто только для чтения."
+    if is_read_only:
+        return False, "Поле формы помечено в PDF флагом «только для чтения»."
+    if is_calculated:
+        return False, "Вычисляемое поле формы открыто только для чтения (скрипты не выполняются)."
+    if has_javascript:
+        return (
+            False,
+            "Поле с JavaScript-логикой открыто только для чтения (скрипты не выполняются).",
+        )
+    if field_kind in ("radio", "combobox", "listbox"):
+        return (
+            False,
+            "Выпадающие списки, списки выбора и радиогруппы пока открыты только для чтения.",
+        )
+    if field_kind == "button":
+        return False, "Кнопки формы открыты только для чтения."
+    if field_kind == "text":
+        return True, None
+    if field_kind == "checkbox":
+        if on_state:
+            return True, None
+        return False, "У флажка не определено состояние включения в PDF."
+    return False, "Неподдерживаемый тип поля формы."
+
+
+def _inspect_form_fields(
+    pymupdf_mod: Any, doc: Any, caps: PdfDocumentCapabilities
+) -> tuple[PdfFormFieldInfo, ...]:
+    co_xrefs = _acroform_co_xrefs(doc)
+    fields: list[PdfFormFieldInfo] = []
+    for page_idx in range(doc.page_count):
+        page = doc[page_idx]
+        try:
+            widgets = list(page.widgets() or ())
+        except Exception:
+            widgets = []
+        for w_idx, widget in enumerate(widgets):
+            rect = widget.rect
+            rect_pt = (float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1))
+            if (
+                any(not isfinite(v) for v in rect_pt)
+                or rect_pt[2] <= rect_pt[0]
+                or rect_pt[3] <= rect_pt[1]
+            ):
+                continue
+            widget_xref = int(getattr(widget, "xref", 0))
+            parent_xref = _widget_parent_xref(doc, widget_xref) if widget_xref > 0 else None
+            kind = _widget_kind_name(pymupdf_mod, int(getattr(widget, "field_type", -1)))
+            flags = int(getattr(widget, "field_flags", 0) or 0)
+            is_read_only = bool(flags & pymupdf_mod.PDF_FIELD_IS_READ_ONLY)
+            is_multiline = bool(flags & pymupdf_mod.PDF_TX_FIELD_IS_MULTILINE)
+            has_calc = bool(getattr(widget, "script_calc", None)) or (
+                widget_xref in co_xrefs or (parent_xref is not None and parent_xref in co_xrefs)
+            )
+            has_js = has_calc or any(
+                bool(getattr(widget, attr, None))
+                for attr in ("script", "script_stroke", "script_format", "script_change")
+            )
+            raw_on = widget.on_state() if kind in ("checkbox", "radio") else None
+            on_state = str(raw_on) if raw_on else None
+            export_states: list[str] = []
+            if kind in ("checkbox", "radio"):
+                try:
+                    bstates = widget.button_states() or {}
+                    for st in bstates.get("normal") or ():
+                        if str(st) not in export_states:
+                            export_states.append(str(st))
+                except Exception:
+                    pass
+                if on_state and on_state not in export_states:
+                    export_states.append(on_state)
+                if "Off" not in export_states:
+                    export_states.append("Off")
+            choice_vals: tuple[str, ...] = ()
+            if kind in ("combobox", "listbox"):
+                try:
+                    raw_choices = getattr(widget, "choice_values", None) or ()
+                    choice_vals = tuple(
+                        c[0] if isinstance(c, (tuple, list)) and c else str(c) for c in raw_choices
+                    )
+                except Exception:
+                    choice_vals = ()
+
+            editable, ro_reason = _widget_edit_policy(
+                caps=caps,
+                field_kind=kind,
+                is_read_only=is_read_only,
+                is_calculated=has_calc,
+                has_javascript=has_js,
+                on_state=on_state,
+            )
+            initial_val = _normalize_widget_value(
+                getattr(widget, "field_value", ""), kind, on_state
+            )
+            fields.append(
+                PdfFormFieldInfo(
+                    page_index=page_idx,
+                    widget_xref=widget_xref,
+                    widget_index=w_idx,
+                    parent_xref=parent_xref,
+                    field_name=str(getattr(widget, "field_name", "") or f"field_{w_idx + 1}"),
+                    field_label=str(getattr(widget, "field_label", "") or ""),
+                    field_kind=kind,
+                    rect_pt=rect_pt,
+                    initial_value=initial_val,
+                    on_state=on_state,
+                    off_state="Off",
+                    export_states=tuple(export_states),
+                    choice_values=choice_vals,
+                    field_flags=flags,
+                    is_read_only=is_read_only,
+                    is_multiline=is_multiline,
+                    has_javascript=has_js,
+                    is_calculated=has_calc,
+                    text_fontsize=float(getattr(widget, "text_fontsize", 0.0) or 0.0),
+                    editable=editable,
+                    read_only_reason=ro_reason,
+                )
+            )
+    return tuple(fields)
 
 
 def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
@@ -453,7 +682,10 @@ def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
                     )
                 )
             caps = _inspect_capabilities(pymupdf_mod, doc)
-            return PdfDetailedInfo(req.path, doc.page_count, tuple(pages), caps)
+            form_fields = _inspect_form_fields(pymupdf_mod, doc, caps)
+            return PdfDetailedInfo(
+                req.path, doc.page_count, tuple(pages), caps, form_fields=form_fields
+            )
 
     if isinstance(req, ThumbnailBatchRequest):
         if req.start_page < 0 or req.count <= 0:
@@ -527,6 +759,8 @@ def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
 
         inserted_fonts: dict[tuple[int, str], str] = {}
         expected_tokens_by_page: dict[int, list[str]] = {}
+        expected_form_tokens_by_page: dict[int, list[str]] = {}
+        expected_form_checks: list[tuple[int, int, str, str, str, str | None]] = []
         pages_with_drawings: set[int] = set()
         pages_with_images: set[int] = set()
         has_font_overlays = False
@@ -545,6 +779,89 @@ def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
                 if extra:
                     page = doc[page_idx]
                     page.set_rotation((int(page.rotation) + extra * 90) % 360)
+
+            if req.form_updates:
+                if caps.has_xfa:
+                    raise ValueError(
+                        "Поля XFA-форм открыты только для чтения и не поддерживают изменение."
+                    )
+                co_xrefs = _acroform_co_xrefs(doc)
+                updates_by_page: dict[int, list[FormFieldUpdateInstruction]] = {}
+                for upd in req.form_updates:
+                    if not (0 <= upd.page_index < doc.page_count):
+                        raise ValueError("Указанная страница PDF отсутствует.")
+                    updates_by_page.setdefault(upd.page_index, []).append(upd)
+                for page_idx, page_updates in updates_by_page.items():
+                    page = doc[page_idx]
+                    page_widgets = list(page.widgets() or ())
+                    by_xref = {int(wg.xref): (idx, wg) for idx, wg in enumerate(page_widgets)}
+                    for upd in page_updates:
+                        found = by_xref.get(int(upd.widget_xref))
+                        if found is None:
+                            raise ValueError(
+                                f"Поле формы «{upd.field_name}» (xref {upd.widget_xref}) "
+                                f"не найдено на странице {page_idx + 1}."
+                            )
+                        w_idx, wg = found
+                        wg_kind = _widget_kind_name(pymupdf_mod, int(wg.field_type))
+                        if wg_kind != upd.field_kind:
+                            raise ValueError(
+                                f"Тип поля формы «{upd.field_name}» не совпадает с ожидаемым."
+                            )
+                        parent_xref = _widget_parent_xref(doc, int(wg.xref))
+                        flags = int(getattr(wg, "field_flags", 0) or 0)
+                        is_ro = bool(flags & pymupdf_mod.PDF_FIELD_IS_READ_ONLY)
+                        is_calc = bool(getattr(wg, "script_calc", None)) or (
+                            int(wg.xref) in co_xrefs
+                            or (parent_xref is not None and parent_xref in co_xrefs)
+                        )
+                        has_js = is_calc or any(
+                            bool(getattr(wg, attr, None))
+                            for attr in (
+                                "script",
+                                "script_stroke",
+                                "script_format",
+                                "script_change",
+                            )
+                        )
+                        raw_on = wg.on_state() if wg_kind in ("checkbox", "radio") else None
+                        on_state = str(raw_on) if raw_on else None
+                        editable, ro_reason = _widget_edit_policy(
+                            caps=caps,
+                            field_kind=wg_kind,
+                            is_read_only=is_ro,
+                            is_calculated=is_calc,
+                            has_javascript=has_js,
+                            on_state=on_state,
+                        )
+                        if not editable:
+                            raise ValueError(
+                                ro_reason
+                                or f"Поле формы «{upd.field_name}» открыто только для чтения."
+                            )
+                        if wg_kind == "checkbox":
+                            allowed = {upd.off_state}
+                            if on_state:
+                                allowed.add(on_state)
+                            if upd.value not in allowed:
+                                raise ValueError(
+                                    f"Недопустимое состояние флажка «{upd.field_name}»: {upd.value!r}."
+                                )
+                            wg.field_value = upd.value
+                            wg.update()
+                        elif wg_kind == "text":
+                            wg.field_value = upd.value
+                            wg.update()
+                            tokens = " ".join(upd.value.split()).split()
+                            if tokens:
+                                expected_form_tokens_by_page.setdefault(page_idx, []).extend(tokens)
+                        else:
+                            raise ValueError(
+                                f"Редактирование поля «{upd.field_name}» данного типа не поддерживается."
+                            )
+                        expected_form_checks.append(
+                            (page_idx, w_idx, upd.field_name, wg_kind, upd.value, on_state)
+                        )
 
             instructions_by_page: dict[int, list[PdfOverlayInstruction]] = {}
             for inst in instructions:
@@ -798,7 +1115,9 @@ def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
             if reopened.page_count != expected_pages:
                 raise ValueError("Сохраняемый PDF не прошёл проверку количества страниц.")
             sizes = []
-            for idx, page in enumerate(reopened):
+            reopened_widgets_by_page: dict[int, list[Any]] = {}
+            for idx in range(reopened.page_count):
+                page = reopened[idx]
                 _validate_page_rect(page.rect)
                 sizes.append((float(page.rect.width), float(page.rect.height)))
                 tokens = expected_tokens_by_page.get(idx)
@@ -808,6 +1127,13 @@ def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
                         raise ValueError(
                             f"Проверка экспорта не подтвердила наличие добавленного текста на странице {idx + 1}."
                         )
+                form_tokens = expected_form_tokens_by_page.get(idx)
+                if form_tokens:
+                    normalized_form = " ".join(page.get_text("text", flags=0).split())
+                    if any(tok not in normalized_form for tok in form_tokens):
+                        raise ValueError(
+                            f"Проверка экспорта не подтвердила видимый текст поля формы на странице {idx + 1}."
+                        )
                 if idx in pages_with_drawings and len(page.get_drawings()) == 0:
                     raise ValueError(
                         f"Проверка экспорта не подтвердила векторные элементы на странице {idx + 1}."
@@ -815,6 +1141,29 @@ def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
                 if idx in pages_with_images and len(page.get_images()) == 0:
                     raise ValueError(
                         f"Проверка экспорта не подтвердила добавленную PNG-подпись на странице {idx + 1}."
+                    )
+                if any(item[0] == idx for item in expected_form_checks):
+                    reopened_widgets_by_page[idx] = list(page.widgets() or ())
+            for (
+                page_idx,
+                w_idx,
+                field_name,
+                wg_kind,
+                expected_val,
+                on_state,
+            ) in expected_form_checks:
+                page_widgets = reopened_widgets_by_page.get(page_idx, [])
+                if not (0 <= w_idx < len(page_widgets)):
+                    raise ValueError(
+                        f"Проверка экспорта не нашла сохранённое поле формы «{field_name}»."
+                    )
+                reopened_wg = page_widgets[w_idx]
+                actual_val = _normalize_widget_value(
+                    getattr(reopened_wg, "field_value", ""), wg_kind, on_state
+                )
+                if actual_val != expected_val:
+                    raise ValueError(
+                        f"Проверка экспорта выявила несоответствие значения поля «{field_name}»."
                     )
             return PdfInfo(req.output_path, reopened.page_count, tuple(sizes))
 

@@ -923,3 +923,318 @@ def test_t12_overlays_under_rotated_0_90_180_270_nonzero_cropbox(tmp_path):
 
             assert exp_img[0] <= ib[0] and ib[2] <= exp_img[2]
             assert exp_img[1] <= ib[1] and ib[3] <= exp_img[3]
+
+
+def _make_acroform_pdf(path: Path, *, with_custom_cb: bool = True) -> None:
+    doc = pymupdf.open()
+    doc.new_page(width=500, height=600)
+    doc.new_page(width=500, height=600)
+    p0 = doc[0]
+    p1 = doc[1]
+
+    w_name = pymupdf.Widget()
+    w_name.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+    w_name.field_name = "applicant_name"
+    w_name.field_label = "ФИО заявителя"
+    w_name.rect = pymupdf.Rect(40, 40, 320, 72)
+    w_name.field_value = "Старое"
+    w_name.text_fontsize = 14
+    p0.add_widget(w_name)
+
+    w_cb = pymupdf.Widget()
+    w_cb.field_type = pymupdf.PDF_WIDGET_TYPE_CHECKBOX
+    w_cb.field_name = "agree_terms"
+    w_cb.rect = pymupdf.Rect(40, 100, 64, 124)
+    w_cb.field_value = False
+    p0.add_widget(w_cb)
+
+    w_ro = pymupdf.Widget()
+    w_ro.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+    w_ro.field_name = "ro_code"
+    w_ro.rect = pymupdf.Rect(40, 150, 240, 180)
+    w_ro.field_value = "FIXED-123"
+    w_ro.field_flags = pymupdf.PDF_FIELD_IS_READ_ONLY
+    p0.add_widget(w_ro)
+
+    w_combo = pymupdf.Widget()
+    w_combo.field_type = pymupdf.PDF_WIDGET_TYPE_COMBOBOX
+    w_combo.field_name = "city_choice"
+    w_combo.rect = pymupdf.Rect(40, 200, 240, 230)
+    w_combo.choice_values = ["Москва", "Казань"]
+    w_combo.field_value = "Москва"
+    p0.add_widget(w_combo)
+
+    w_calc = pymupdf.Widget()
+    w_calc.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+    w_calc.field_name = "calc_total"
+    w_calc.rect = pymupdf.Rect(40, 250, 240, 280)
+    w_calc.field_value = "100"
+    w_calc.script_calc = "event.value = 100;"
+    p0.add_widget(w_calc)
+
+    w_shared_0 = pymupdf.Widget()
+    w_shared_0.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+    w_shared_0.field_name = "shared_doc_num"
+    w_shared_0.rect = pymupdf.Rect(40, 310, 240, 340)
+    w_shared_0.field_value = "InitNum"
+    p0.add_widget(w_shared_0)
+
+    w_shared_1 = pymupdf.Widget()
+    w_shared_1.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+    w_shared_1.field_name = "shared_doc_num"
+    w_shared_1.rect = pymupdf.Rect(40, 40, 240, 70)
+    w_shared_1.field_value = "InitNum"
+    p1.add_widget(w_shared_1)
+
+    w_dup = pymupdf.Widget()
+    w_dup.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+    w_dup.field_name = "common_field"
+    w_dup.rect = pymupdf.Rect(40, 100, 240, 130)
+    w_dup.field_value = "DocAValue"
+    p1.add_widget(w_dup)
+
+    raw_bytes = doc.tobytes()
+    doc.close()
+
+    d2 = pymupdf.open(stream=raw_bytes, filetype="pdf")
+    p2_0 = d2[0]
+    p2_1 = d2[1]
+    ws0 = list(p2_0.widgets() or ())
+    ws1 = list(p2_1.widgets() or ())
+    wg_name = next(w for w in ws0 if w.field_name == "applicant_name")
+    wg_cb = next(w for w in ws0 if w.field_name == "agree_terms")
+    wg_ro = next(w for w in ws0 if w.field_name == "ro_code")
+    wg_combo = next(w for w in ws0 if w.field_name == "city_choice")
+    wg_calc = next(w for w in ws0 if w.field_name == "calc_total")
+    wg_s0 = next(w for w in ws0 if w.field_name == "shared_doc_num")
+    wg_s1 = next(w for w in ws1 if w.field_name == "shared_doc_num")
+    wg_dup = next(w for w in ws1 if w.field_name == "common_field")
+
+    # Link wg_s0 and wg_s1 under a single /Parent field object with /Kids.
+    parent_xref = d2.get_new_xref()
+    d2.update_object(
+        parent_xref,
+        f"<< /FT /Tx /T (shared_doc_num) /V (InitNum) /Kids [{wg_s0.xref} 0 R {wg_s1.xref} 0 R] >>",
+    )
+    for wx in (wg_s0.xref, wg_s1.xref):
+        d2.xref_set_key(wx, "Parent", f"{parent_xref} 0 R")
+        d2.xref_set_key(wx, "T", "null")
+        d2.xref_set_key(wx, "FT", "null")
+        d2.xref_set_key(wx, "V", "null")
+
+    if with_custom_cb:
+        ap_yes = d2.xref_get_key(wg_cb.xref, "AP/N/Yes")[1]
+        ap_off = d2.xref_get_key(wg_cb.xref, "AP/N/Off")[1]
+        d2.xref_set_key(wg_cb.xref, "AP/N", f"<< /Approved {ap_yes} /Off {ap_off} >>")
+
+    cat = d2.pdf_catalog()
+    d2.xref_set_key(
+        cat,
+        "AcroForm/Fields",
+        (
+            f"[{wg_name.xref} 0 R {wg_cb.xref} 0 R {wg_ro.xref} 0 R "
+            f"{wg_combo.xref} 0 R {wg_calc.xref} 0 R {parent_xref} 0 R {wg_dup.xref} 0 R]"
+        ),
+    )
+    d2.xref_set_key(cat, "AcroForm/CO", f"[{wg_calc.xref} 0 R]")
+    d2.save(path)
+    d2.close()
+
+
+def test_acroform_text_and_checkbox_roundtrip_cyrillic_appearance_and_custom_export_state(tmp_path):
+    src = tmp_path / "acroform_src.pdf"
+    _make_acroform_pdf(src, with_custom_cb=True)
+
+    guard = OriginalGuard()
+    worker = PdfWorkerClient()
+    out = tmp_path / "acroform_out.pdf"
+    try:
+        session = PdfDocumentSession.open(src, worker=worker, original_guard=guard)
+        assert session.sources[0].capabilities.has_forms
+        p0 = session.pages[0]
+        f_name = next(f for f in p0.form_fields if f.field_name == "applicant_name")
+        f_cb = next(f for f in p0.form_fields if f.field_name == "agree_terms")
+
+        assert f_name.editable and f_name.display_title == "ФИО заявителя"
+        assert f_cb.editable and f_cb.on_state == "Approved" and f_cb.off_state == "Off"
+        assert set(f_cb.export_states) >= {"Approved", "Off"}
+
+        # Arbitrary invalid state name rejected cleanly on checkbox.
+        with pytest.raises(ValueError, match="состояние флажка"):
+            session.set_form_field_value(f_cb.field_id, "BogusState")
+
+        session.set_form_field_value(f_name.field_id, "Петрова Анна ЇїЄєҐґ №9")
+        session.toggle_checkbox_field(f_cb.field_id)
+        updated_cb = session.get_form_field(f_cb.field_id)[1]
+        assert updated_cb.value == "Approved" and updated_cb.is_checked
+
+        export_edited_pdf(session, out, worker=worker, original_guard=guard)
+    finally:
+        worker.shutdown()
+
+    with pymupdf.open(out) as reopened:
+        p0_out = reopened[0]
+        widgets_out = list(p0_out.widgets() or ())
+        assert len(widgets_out) > 0  # Widgets preserved natively without flattening.
+        by_name = {w.field_name: w for w in widgets_out}
+        assert by_name["applicant_name"].field_value == "Петрова Анна ЇїЄєҐґ №9"
+        assert by_name["agree_terms"].field_value == "Approved"
+        # Visible Cyrillic appearance regenerated and readable via text extraction + rendering.
+        assert "Петрова Анна ЇїЄєҐґ №9" in p0_out.get_text("text", flags=0)
+        pix = p0_out.get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False)
+        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+        # Check dark text pixels in applicant_name rect (40..320, 40..72) @ 2x and checkmark @ 2x.
+        assert int((arr[84:140, 84:560].mean(axis=2) < 180).sum()) > 100
+        assert int((arr[204:244, 84:124].mean(axis=2) < 180).sum()) > 20
+
+
+def test_acroform_linked_multi_widget_parent_and_independent_duplicate_names_across_sources(
+    tmp_path,
+):
+    src_a = tmp_path / "src_a.pdf"
+    src_b = tmp_path / "src_b.pdf"
+    _make_acroform_pdf(src_a)
+
+    db = pymupdf.open()
+    pb = db.new_page(width=400, height=300)
+    wb = pymupdf.Widget()
+    wb.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+    wb.field_name = "common_field"
+    wb.rect = pymupdf.Rect(40, 40, 240, 70)
+    wb.field_value = "DocBInitial"
+    pb.add_widget(wb)
+    db.save(src_b)
+    db.close()
+
+    guard = OriginalGuard()
+    worker = PdfWorkerClient()
+    out_a = tmp_path / "out_a.pdf"
+    out_b = tmp_path / "out_b.pdf"
+    try:
+        sess_a = PdfDocumentSession.open(src_a, worker=worker, original_guard=guard)
+        sess_b = PdfDocumentSession.open(src_b, worker=worker, original_guard=guard)
+
+        s0 = next(f for f in sess_a.pages[0].form_fields if f.field_name == "shared_doc_num")
+        s1 = next(f for f in sess_a.pages[1].form_fields if f.field_name == "shared_doc_num")
+        assert s0.field_id != s1.field_id
+        assert s0.field_group_id == s1.field_group_id
+        assert sess_a.linked_form_field_count(s0.field_id) == 2
+
+        sess_a.set_form_field_value(s0.field_id, "ДОГ-2026/15")
+        # Both linked widgets across pages stay synchronized automatically.
+        assert sess_a.get_form_field(s1.field_id)[1].value == "ДОГ-2026/15"
+
+        # Duplicate field names across separate sources stay strictly isolated.
+        dup_a = next(f for f in sess_a.pages[1].form_fields if f.field_name == "common_field")
+        dup_b = next(f for f in sess_b.pages[0].form_fields if f.field_name == "common_field")
+        assert dup_a.field_id != dup_b.field_id
+        assert dup_a.field_group_id != dup_b.field_group_id
+
+        sess_a.set_form_field_value(dup_a.field_id, "Только А")
+        assert sess_b.get_form_field(dup_b.field_id)[1].value == "DocBInitial"
+
+        export_edited_pdf(sess_a, out_a, worker=worker, original_guard=guard)
+        export_edited_pdf(sess_b, out_b, worker=worker, original_guard=guard)
+    finally:
+        worker.shutdown()
+
+    with pymupdf.open(out_a) as ra, pymupdf.open(out_b) as rb:
+        wa0 = next(w for w in ra[0].widgets() if w.field_name == "shared_doc_num")
+        wa1 = next(w for w in ra[1].widgets() if w.field_name == "shared_doc_num")
+        assert wa0.field_value == "ДОГ-2026/15"
+        assert wa1.field_value == "ДОГ-2026/15"
+        wb0 = next(w for w in rb[0].widgets() if w.field_name == "common_field")
+        assert wb0.field_value == "DocBInitial"
+
+
+def test_acroform_readonly_choice_radio_calculated_js_signature_and_xfa_limitations(tmp_path):
+    src = tmp_path / "limits.pdf"
+    _make_acroform_pdf(src)
+
+    # Also build a tiny PDF with XFA xref entry and signature widget.
+    xfa_pdf = tmp_path / "xfa_sig.pdf"
+    dx = pymupdf.open()
+    px = dx.new_page(width=400, height=300)
+    wt = pymupdf.Widget()
+    wt.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+    wt.field_name = "xfa_text"
+    wt.rect = pymupdf.Rect(30, 30, 200, 60)
+    px.add_widget(wt)
+    wsig = pymupdf.Widget()
+    wsig.field_type = pymupdf.PDF_WIDGET_TYPE_SIGNATURE
+    wsig.field_name = "sig_box"
+    wsig.rect = pymupdf.Rect(30, 80, 200, 120)
+    px.add_widget(wsig)
+    dx_bytes = dx.tobytes()
+    dx.close()
+    dx2 = pymupdf.open(stream=dx_bytes, filetype="pdf")
+    xfa_xref = dx2.get_new_xref()
+    dx2.update_object(xfa_xref, "<</DummyXFA true>>")
+    dx2.xref_set_key(dx2.pdf_catalog(), "AcroForm/XFA", f"{xfa_xref} 0 R")
+    dx2.save(xfa_pdf)
+    dx2.close()
+
+    guard = OriginalGuard()
+    worker = PdfWorkerClient()
+    try:
+        session = PdfDocumentSession.open(src, worker=worker, original_guard=guard)
+        p0 = session.pages[0]
+        f_ro = next(f for f in p0.form_fields if f.field_name == "ro_code")
+        f_combo = next(f for f in p0.form_fields if f.field_name == "city_choice")
+        f_calc = next(f for f in p0.form_fields if f.field_name == "calc_total")
+
+        for ro_field in (f_ro, f_combo, f_calc):
+            assert not ro_field.editable and ro_field.read_only_reason
+            with pytest.raises(ValueError):
+                session.set_form_field_value(ro_field.field_id, "Mutate")
+        assert any("JavaScript" in note or "вычисляем" in note for note in session.limitations)
+
+        xfa_session = PdfDocumentSession.open(xfa_pdf, worker=worker, original_guard=guard)
+        assert xfa_session.sources[0].capabilities.has_xfa
+        assert xfa_session.sources[0].capabilities.has_signatures
+        for xf in xfa_session.pages[0].form_fields:
+            assert not xf.editable and xf.read_only_reason
+    finally:
+        worker.shutdown()
+
+
+def test_acroform_fields_on_rotated_and_cropped_pages(tmp_path):
+    src = tmp_path / "rot_crop_form.pdf"
+    doc = pymupdf.open()
+    for rot in (0, 90, 180, 270):
+        page = doc.new_page(width=400, height=600)
+        page.set_mediabox(pymupdf.Rect(20, 30, 420, 630))
+        page.set_cropbox(pymupdf.Rect(70, 80, 370, 560))
+        w = pymupdf.Widget()
+        w.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+        w.field_name = f"field_{rot}"
+        w.rect = pymupdf.Rect(30, 40, 210, 72)
+        w.field_value = f"Old_{rot}"
+        w.text_fontsize = 14
+        page.add_widget(w)
+        page.set_rotation(rot)
+    doc.save(src)
+    doc.close()
+
+    guard = OriginalGuard()
+    worker = PdfWorkerClient()
+    out = tmp_path / "rot_crop_form_out.pdf"
+    try:
+        session = PdfDocumentSession.open(src, worker=worker, original_guard=guard)
+        for idx, page in enumerate(session.pages):
+            field = page.form_fields[0]
+            assert (field.x_pt, field.y_pt, field.width_pt, field.height_pt) == pytest.approx(
+                (30.0, 40.0, 180.0, 32.0), abs=0.5
+            )
+            session.set_form_field_value(field.field_id, f"Форма №{idx + 1}")
+        export_edited_pdf(session, out, worker=worker, original_guard=guard)
+    finally:
+        worker.shutdown()
+
+    with pymupdf.open(out) as check:
+        for idx, rot in enumerate((0, 90, 180, 270)):
+            pg = check[idx]
+            assert pg.rotation == rot
+            wg = list(pg.widgets() or ())[0]
+            assert wg.field_value == f"Форма №{idx + 1}"
+            assert f"Форма №{idx + 1}" in pg.get_text("text", flags=0)

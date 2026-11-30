@@ -24,6 +24,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QColorDialog,
     QComboBox,
     QDialog,
@@ -64,6 +65,7 @@ from ..pdf_editor import (
     INK_WIDTH_MAX_PT,
     INK_WIDTH_MIN_PT,
     PdfDocumentSession,
+    PdfFormFieldState,
     PdfImageOverlay,
     PdfInkOverlay,
     PdfOverlay,
@@ -77,6 +79,7 @@ from ..pdf_editor import (
     _next_page_id,
     _next_session_generation,
     _next_source_id,
+    build_page_form_fields,
     check_overlay_fit,
     create_upright_image_overlay,
     create_upright_stamp_overlay,
@@ -477,6 +480,111 @@ class _SelectionDecorItem(QGraphicsItem):
             painter.restore()
 
 
+class PdfFormFieldItem(QGraphicsItem):
+    """Scene highlight & live value preview for an ``AcroForm`` widget at ``1 scene unit = 1 pt``."""
+
+    def __init__(
+        self,
+        field: PdfFormFieldState,
+        *,
+        selected: bool,
+        accent_color: QColor,
+        adapter: PdfPageCoordinateAdapter,
+        z_value: float = 12.0,
+    ):
+        super().__init__()
+        self.field = field
+        self.selected = selected
+        self.accent_color = accent_color
+        self.adapter = adapter
+        self.setPos(field.x_pt, field.y_pt)
+        self.setZValue(z_value)
+
+    def boundingRect(self) -> QRectF:
+        return QRectF(-2.0, -2.0, self.field.width_pt + 4.0, self.field.height_pt + 4.0)
+
+    def _draw_upright(self, painter: QPainter, draw_fn) -> None:
+        w, h = self.field.width_pt, self.field.height_pt
+        rot = self.adapter.effective_rotation % 360
+        painter.save()
+        if rot == 0:
+            draw_fn(QRectF(0.0, 0.0, w, h))
+        elif rot == 90:
+            painter.translate(0.0, h)
+            painter.rotate(-90.0)
+            draw_fn(QRectF(0.0, 0.0, h, w))
+        elif rot == 180:
+            painter.translate(w, h)
+            painter.rotate(180.0)
+            draw_fn(QRectF(0.0, 0.0, w, h))
+        else:
+            painter.translate(w, 0.0)
+            painter.rotate(90.0)
+            draw_fn(QRectF(0.0, 0.0, h, w))
+        painter.restore()
+
+    def paint(self, painter: QPainter, option, widget=None):
+        f = self.field
+        box = QRectF(0.0, 0.0, f.width_pt, f.height_pt)
+        painter.save()
+        if f.editable and f.is_modified:
+            painter.fillRect(box, QColor(255, 255, 255, 240))
+            if f.field_kind == "checkbox":
+                if f.is_checked:
+                    sz = max(8.0, min(f.width_pt, f.height_pt) * 0.78)
+                    painter.setPen(QColor("#111827"))
+                    painter.setFont(_qfont_for_overlay("sans-bold", sz))
+                    self._draw_upright(
+                        painter,
+                        lambda r: painter.drawText(r, Qt.AlignmentFlag.AlignCenter, "✓"),
+                    )
+            elif f.field_kind == "text" and f.value:
+                rot = self.adapter.effective_rotation % 360
+                disp_h = f.width_pt if rot in (90, 270) else f.height_pt
+                sz = (
+                    f.text_fontsize
+                    if 5.0 <= f.text_fontsize <= 36.0
+                    else max(8.0, min(14.0, disp_h * 0.55))
+                )
+                painter.setPen(QColor("#111827"))
+                painter.setFont(_qfont_for_overlay("sans", sz))
+                flags = (
+                    Qt.AlignmentFlag.AlignLeft
+                    | (
+                        Qt.AlignmentFlag.AlignTop
+                        if f.is_multiline
+                        else Qt.AlignmentFlag.AlignVCenter
+                    )
+                    | Qt.TextFlag.TextWordWrap
+                )
+                self._draw_upright(
+                    painter,
+                    lambda r: painter.drawText(r.adjusted(2.0, 1.0, -2.0, -1.0), flags, f.value),
+                )
+        elif f.editable:
+            painter.fillRect(box, QColor(37, 99, 235, 36))
+        else:
+            painter.fillRect(box, QColor(100, 116, 139, 28))
+
+        if f.editable:
+            pen = QPen(
+                self.accent_color if self.selected else QColor(37, 99, 235, 195),
+                1.8 if self.selected else 1.1,
+                Qt.PenStyle.SolidLine,
+            )
+        else:
+            pen = QPen(
+                self.accent_color if self.selected else QColor(100, 116, 139, 175),
+                1.5 if self.selected else 1.0,
+                Qt.PenStyle.DashLine,
+            )
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(box)
+        painter.restore()
+
+
 class PdfPageCanvas(QGraphicsView):
     """Interactive PDF page canvas in unrotated PDF points with separate rotation transform."""
 
@@ -488,6 +596,9 @@ class PdfPageCanvas(QGraphicsView):
     overlayEditRequested = Signal(str)
     overlayMovedOrResized = Signal(str, object, str)
     overlayDeleteRequested = Signal(str)
+    formFieldSelected = Signal(object)
+    formCheckboxToggled = Signal(str)
+    formFieldEditRequested = Signal(str)
     toolCancelled = Signal()
     draftChanged = Signal(bool)
 
@@ -514,12 +625,15 @@ class PdfPageCanvas(QGraphicsView):
         self.auto_fit: bool = True
         self._tool_mode: str = "select"
         self._overlays: list[PdfOverlay] = []
+        self._form_fields: list[PdfFormFieldState] = []
         self._invalid_ids: set[str] = set()
         self.selected_overlay_id: str | None = None
+        self.selected_form_field_id: str | None = None
 
         self._paper_item = None
         self._pixmap_item: QGraphicsPixmapItem | None = None
         self.overlay_items: dict[str, PdfOverlayItem] = {}
+        self.form_field_items: dict[str, PdfFormFieldItem] = {}
         self._decor_items: list[_SelectionDecorItem] = []
         self._image_pixmaps: dict[tuple[str, int], QPixmap] = {}
 
@@ -561,14 +675,16 @@ class PdfPageCanvas(QGraphicsView):
         self._rebuild_overlay_items()
 
     def set_tool_mode(self, mode: str) -> None:
-        if mode not in ("select", "text", "whiteout", "stamp", "ink"):
+        if mode not in ("select", "text", "whiteout", "stamp", "ink", "form"):
             raise ValueError(f"Unknown PDF tool mode: {mode!r}")
         if self.is_dragging:
             self.cancel_drag()
         self._tool_mode = mode
         if mode != "select":
             self.setDragMode(QGraphicsView.DragMode.NoDrag)
-            self.viewport().setCursor(Qt.CursorShape.CrossCursor)
+            self.viewport().setCursor(
+                Qt.CursorShape.PointingHandCursor if mode == "form" else Qt.CursorShape.CrossCursor
+            )
         else:
             self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
             self.viewport().unsetCursor()
@@ -577,9 +693,12 @@ class PdfPageCanvas(QGraphicsView):
         self.cancel_drag(emit=False)
         self._adapter = None
         self._overlays = []
+        self._form_fields = []
         self._invalid_ids.clear()
         self.selected_overlay_id = None
+        self.selected_form_field_id = None
         self.overlay_items.clear()
+        self.form_field_items.clear()
         self._decor_items.clear()
         self._image_pixmaps.clear()
         self._paper_item = None
@@ -595,6 +714,7 @@ class PdfPageCanvas(QGraphicsView):
         render_scale: float,
         overlays: tuple[PdfOverlay, ...] | list[PdfOverlay],
         *,
+        form_fields: tuple[PdfFormFieldState, ...] | list[PdfFormFieldState] = (),
         invalid_ids: set[str] | None = None,
         preserve_view: bool = False,
     ) -> None:
@@ -608,15 +728,21 @@ class PdfPageCanvas(QGraphicsView):
         self._adapter = adapter
         self._render_scale = float(render_scale)
         self._overlays = list(overlays)
+        self._form_fields = list(form_fields)
         self._invalid_ids = set(invalid_ids or ())
         if self.selected_overlay_id is not None and all(
             ov.id != self.selected_overlay_id for ov in self._overlays
         ):
             self.selected_overlay_id = None
+        if self.selected_form_field_id is not None and all(
+            f.field_id != self.selected_form_field_id for f in self._form_fields
+        ):
+            self.selected_form_field_id = None
 
         w = adapter.unrotated_width_pt
         h = adapter.unrotated_height_pt
         self.overlay_items.clear()
+        self.form_field_items.clear()
         self._decor_items.clear()
         self.scene().clear()
         self._paper_item = self.scene().addRect(
@@ -664,15 +790,47 @@ class PdfPageCanvas(QGraphicsView):
             self.selected_overlay_id = None
         self._rebuild_overlay_items()
 
+    def set_form_fields(
+        self, form_fields: tuple[PdfFormFieldState, ...] | list[PdfFormFieldState]
+    ) -> None:
+        self._form_fields = list(form_fields)
+        if self.selected_form_field_id is not None and all(
+            f.field_id != self.selected_form_field_id for f in self._form_fields
+        ):
+            self.selected_form_field_id = None
+        self._rebuild_overlay_items()
+
     def select_overlay(self, overlay_id: str | None, *, emit: bool = False) -> None:
         if overlay_id is not None and all(ov.id != overlay_id for ov in self._overlays):
             overlay_id = None
-        if self.selected_overlay_id == overlay_id:
+        cleared_form = False
+        if overlay_id is not None and self.selected_form_field_id is not None:
+            self.selected_form_field_id = None
+            cleared_form = True
+        if self.selected_overlay_id == overlay_id and not cleared_form:
             return
         self.selected_overlay_id = overlay_id
         self._rebuild_overlay_items()
         if emit:
+            if cleared_form:
+                self.formFieldSelected.emit(None)
             self.overlaySelected.emit(overlay_id)
+
+    def select_form_field(self, field_id: str | None, *, emit: bool = False) -> None:
+        if field_id is not None and all(f.field_id != field_id for f in self._form_fields):
+            field_id = None
+        cleared_overlay = False
+        if field_id is not None and self.selected_overlay_id is not None:
+            self.selected_overlay_id = None
+            cleared_overlay = True
+        if self.selected_form_field_id == field_id and not cleared_overlay:
+            return
+        self.selected_form_field_id = field_id
+        self._rebuild_overlay_items()
+        if emit:
+            if cleared_overlay:
+                self.overlaySelected.emit(None)
+            self.formFieldSelected.emit(field_id)
 
     def _pixmap_for_overlay(self, overlay: PdfImageOverlay) -> QPixmap:
         key = (overlay.id, id(overlay.png_bytes))
@@ -687,6 +845,10 @@ class PdfPageCanvas(QGraphicsView):
             if item.scene() is self.scene():
                 self.scene().removeItem(item)
         self.overlay_items.clear()
+        for fitem in self.form_field_items.values():
+            if fitem.scene() is self.scene():
+                self.scene().removeItem(fitem)
+        self.form_field_items.clear()
         for decor in self._decor_items:
             if decor.scene() is self.scene():
                 self.scene().removeItem(decor)
@@ -695,6 +857,17 @@ class PdfPageCanvas(QGraphicsView):
         if self._adapter is None:
             self._image_pixmaps.clear()
             return
+
+        for fidx, field in enumerate(self._form_fields):
+            fitem = PdfFormFieldItem(
+                field,
+                selected=(field.field_id == self.selected_form_field_id),
+                accent_color=self._accent_color,
+                adapter=self._adapter,
+                z_value=12.0 + fidx * 0.001,
+            )
+            self.scene().addItem(fitem)
+            self.form_field_items[field.field_id] = fitem
 
         active_img_keys = {
             (ov.id, id(ov.png_bytes)) for ov in self._overlays if isinstance(ov, PdfImageOverlay)
@@ -784,6 +957,16 @@ class PdfPageCanvas(QGraphicsView):
                 and ov.y_pt - pad <= scene_pt.y() <= ov.y_pt + ov.height_pt + pad
             ):
                 return ov
+        return None
+
+    def _hit_test_form_field(self, scene_pt: QPointF) -> PdfFormFieldState | None:
+        pad = 3.0 / max(self._zoom, 0.25)
+        for field in reversed(self._form_fields):
+            if (
+                field.x_pt - pad <= scene_pt.x() <= field.x_pt + field.width_pt + pad
+                and field.y_pt - pad <= scene_pt.y() <= field.y_pt + field.height_pt + pad
+            ):
+                return field
         return None
 
     def _is_on_resize_handle(self, viewport_pos: QPointF, overlay: PdfOverlay) -> bool:
@@ -881,6 +1064,18 @@ class PdfPageCanvas(QGraphicsView):
                     self.draftChanged.emit(True)
                 event.accept()
                 return
+            if self._tool_mode == "form":
+                hit_field = self._hit_test_form_field(scene_pt)
+                if hit_field is not None:
+                    self.select_form_field(hit_field.field_id, emit=True)
+                    if hit_field.field_kind == "checkbox" and hit_field.editable:
+                        self.formCheckboxToggled.emit(hit_field.field_id)
+                    elif hit_field.field_kind == "text" and hit_field.editable:
+                        self.formFieldEditRequested.emit(hit_field.field_id)
+                elif self.selected_form_field_id is not None:
+                    self.select_form_field(None, emit=True)
+                event.accept()
+                return
 
             if self.selected_overlay_id is not None:
                 sel = next((ov for ov in self._overlays if ov.id == self.selected_overlay_id), None)
@@ -906,8 +1101,20 @@ class PdfPageCanvas(QGraphicsView):
                 event.accept()
                 return
 
+            hit_field = self._hit_test_form_field(scene_pt)
+            if hit_field is not None:
+                self.select_form_field(hit_field.field_id, emit=True)
+                if hit_field.field_kind == "checkbox" and hit_field.editable:
+                    self.formCheckboxToggled.emit(hit_field.field_id)
+                elif hit_field.field_kind == "text" and hit_field.editable:
+                    self.formFieldEditRequested.emit(hit_field.field_id)
+                event.accept()
+                return
+
             if self.selected_overlay_id is not None:
                 self.select_overlay(None, emit=True)
+            if self.selected_form_field_id is not None:
+                self.select_form_field(None, emit=True)
 
         super().mousePressEvent(event)
 
@@ -1093,6 +1300,13 @@ class PdfPageCanvas(QGraphicsView):
             if hit is not None:
                 self.select_overlay(hit.id, emit=True)
                 self.overlayEditRequested.emit(hit.id)
+                event.accept()
+                return
+            hit_field = self._hit_test_form_field(scene_pt)
+            if hit_field is not None:
+                self.select_form_field(hit_field.field_id, emit=True)
+                if hit_field.editable and hit_field.field_kind == "text":
+                    self.formFieldEditRequested.emit(hit_field.field_id)
                 event.accept()
                 return
         super().mouseDoubleClickEvent(event)
@@ -1316,6 +1530,7 @@ class PdfEditorWidget(PdfWorkspaceBase):
         self._closed = False
         self._syncing = False
         self._text_dirty_for_history = False
+        self._form_text_dirty_for_history = False
         self._active_stamp_kind = "check"
         self._date_provider = date.today
         self._page_images: dict[tuple[str, int], Image.Image] = {}
@@ -1327,6 +1542,11 @@ class PdfEditorWidget(PdfWorkspaceBase):
         self._text_commit_timer.setSingleShot(True)
         self._text_commit_timer.setInterval(300)
         self._text_commit_timer.timeout.connect(self._flush_text_history)
+
+        self._form_text_commit_timer = QTimer(self)
+        self._form_text_commit_timer.setSingleShot(True)
+        self._form_text_commit_timer.setInterval(300)
+        self._form_text_commit_timer.timeout.connect(self._flush_form_text_history)
 
         self._build_ui()
         self.apply_theme_palette(self.palette)
@@ -1453,6 +1673,15 @@ class PdfEditorWidget(PdfWorkspaceBase):
         )
         self.ink_tool_button.setCheckable(True)
         tools.addWidget(self.ink_tool_button)
+        self.form_tool_button = self._make_button(
+            "Поля формы",
+            lambda: self.set_tool("form"),
+            variant="secondary",
+            icon_name="form",
+            tooltip="Выбор и заполнение обнаруженных полей формы PDF (AcroForm)",
+        )
+        self.form_tool_button.setCheckable(True)
+        tools.addWidget(self.form_tool_button)
         tools.addStretch()
         center_layout.addLayout(tools)
 
@@ -1466,6 +1695,9 @@ class PdfEditorWidget(PdfWorkspaceBase):
         self.canvas.overlayEditRequested.connect(self._focus_text_editor)
         self.canvas.overlayMovedOrResized.connect(self._on_overlay_moved_or_resized)
         self.canvas.overlayDeleteRequested.connect(self.delete_overlay)
+        self.canvas.formFieldSelected.connect(self._on_canvas_form_field_selected)
+        self.canvas.formCheckboxToggled.connect(self.toggle_form_checkbox)
+        self.canvas.formFieldEditRequested.connect(self._focus_form_text_editor)
         self.canvas.toolCancelled.connect(lambda: self.set_tool("select"))
         self.canvas.draftChanged.connect(lambda _d: self.stateChanged.emit())
         center_layout.addWidget(self.canvas, 1)
@@ -1677,6 +1909,42 @@ class PdfEditorWidget(PdfWorkspaceBase):
         text_form.addRow(self.overlay_error_label)
         controls_layout.addWidget(self.text_group)
 
+        self.form_group = QGroupBox("Поля формы (AcroForm)")
+        form_layout = QVBoxLayout(self.form_group)
+        self.form_summary_label = QLabel("Поля формы не обнаружены.")
+        self.form_summary_label.setWordWrap(True)
+        set_widget_property(self.form_summary_label, "status", "muted")
+        form_layout.addWidget(self.form_summary_label)
+
+        self.form_field_combo = QComboBox()
+        self.form_field_combo.setAccessibleName("Список полей формы на странице PDF")
+        form_layout.addWidget(self.form_field_combo)
+
+        self.form_field_meta_label = QLabel("")
+        self.form_field_meta_label.setWordWrap(True)
+        set_widget_property(self.form_field_meta_label, "status", "muted")
+        form_layout.addWidget(self.form_field_meta_label)
+
+        self.form_text_edit = QPlainTextEdit()
+        self.form_text_edit.setAccessibleName("Значение текстового поля формы PDF")
+        self.form_text_edit.setPlaceholderText(
+            "Введите значение поля формы (поддерживается кириллица)…"
+        )
+        self.form_text_edit.setMaximumHeight(72)
+        self.form_text_edit.installEventFilter(self)
+        form_layout.addWidget(self.form_text_edit)
+
+        self.form_checkbox_control = QCheckBox("Отмечено")
+        self.form_checkbox_control.setAccessibleName("Состояние флажка формы PDF")
+        form_layout.addWidget(self.form_checkbox_control)
+
+        self.form_readonly_label = QLabel()
+        self.form_readonly_label.setWordWrap(True)
+        set_widget_property(self.form_readonly_label, "status", "warning")
+        self.form_readonly_label.hide()
+        form_layout.addWidget(self.form_readonly_label)
+        controls_layout.addWidget(self.form_group)
+
         self.status_group = QGroupBox("Сохранение PDF")
         status_layout = QVBoxLayout(self.status_group)
         self.status_label = QLabel(
@@ -1715,6 +1983,9 @@ class PdfEditorWidget(PdfWorkspaceBase):
         self.size_spin.valueChanged.connect(self._on_style_edited)
         self.stroke_width_spin.valueChanged.connect(self._on_style_edited)
         self.opacity_spin.valueChanged.connect(self._on_style_edited)
+        self.form_field_combo.currentIndexChanged.connect(self._on_form_combo_changed)
+        self.form_text_edit.textChanged.connect(self._on_form_text_edited)
+        self.form_checkbox_control.toggled.connect(self._on_form_checkbox_widget_toggled)
 
     def apply_theme_palette(self, palette: ThemePalette) -> None:
         self.palette = palette
@@ -1726,12 +1997,19 @@ class PdfEditorWidget(PdfWorkspaceBase):
             btn.setIconSize(QSize(18, 18))
 
     def eventFilter(self, watched, event):
-        if watched is getattr(self, "text_edit", None) and event.type() == QEvent.Type.FocusOut:
-            self._flush_text_history()
+        if event.type() == QEvent.Type.FocusOut:
+            if watched is getattr(self, "text_edit", None):
+                self._flush_text_history()
+            elif watched is getattr(self, "form_text_edit", None):
+                self._flush_form_text_history()
         return super().eventFilter(watched, event)
 
-    def on_deactivated(self) -> None:
+    def _flush_pending_history(self) -> None:
         self._flush_text_history()
+        self._flush_form_text_history()
+
+    def on_deactivated(self) -> None:
+        self._flush_pending_history()
         self.canvas.cancel_drag()
         if self.canvas.tool_mode != "select":
             self.set_tool("select")
@@ -1752,6 +2030,7 @@ class PdfEditorWidget(PdfWorkspaceBase):
         self._render_seq += 1
         self._save_seq += 1
         self._text_commit_timer.stop()
+        self._form_text_commit_timer.stop()
         self.canvas.cancel_drag(emit=False)
         if self.host is not None and self.session is not None:
             self.host.pdf_worker.cancel_session(self.session.session_generation)
@@ -1808,6 +2087,7 @@ class PdfEditorWidget(PdfWorkspaceBase):
         self.whiteout_tool_button.setChecked(tool == "whiteout")
         self.stamp_tool_button.setChecked(tool == "stamp")
         self.ink_tool_button.setChecked(tool == "ink")
+        self.form_tool_button.setChecked(tool == "form")
 
     def activate_stamp_preset(self, kind: str, custom_label: str = "") -> None:
         if kind == "custom" and custom_label.strip():
@@ -1882,7 +2162,9 @@ class PdfEditorWidget(PdfWorkspaceBase):
             return False
 
         self._text_commit_timer.stop()
+        self._form_text_commit_timer.stop()
         self._text_dirty_for_history = False
+        self._form_text_dirty_for_history = False
         self.canvas.cancel_drag(emit=False)
         self.set_tool("select")
 
@@ -1921,6 +2203,7 @@ class PdfEditorWidget(PdfWorkspaceBase):
                         geometry=pg,
                         extra_turns=0,
                         overlays=(),
+                        form_fields=build_page_form_fields(src_id, pg.page_index, info.form_fields),
                     )
                     for pg in info.pages
                 ]
@@ -1939,6 +2222,10 @@ class PdfEditorWidget(PdfWorkspaceBase):
                 self.open_exported_button.hide()
                 self.current_page_id = pages[0].page_id if pages else None
                 self.canvas.select_overlay(None, emit=False)
+                self.canvas.select_form_field(
+                    pages[0].form_fields[0].field_id if pages and pages[0].form_fields else None,
+                    emit=False,
+                )
                 self._populate_page_rail()
                 self._sync_ui_state()
                 self.stateChanged.emit()
@@ -2046,10 +2333,15 @@ class PdfEditorWidget(PdfWorkspaceBase):
         page_id = item.data(PAGE_ID_ROLE)
         if not isinstance(page_id, str) or page_id == self.current_page_id:
             return
-        self._flush_text_history()
+        self._flush_pending_history()
         self.canvas.cancel_drag(emit=False)
         self.current_page_id = page_id
         self.canvas.select_overlay(None, emit=False)
+        cur_page = self._current_page()
+        self.canvas.select_form_field(
+            cur_page.form_fields[0].field_id if cur_page and cur_page.form_fields else None,
+            emit=False,
+        )
         self._render_current_page(preserve_view=False)
         self._sync_ui_state()
         self.stateChanged.emit()
@@ -2069,6 +2361,13 @@ class PdfEditorWidget(PdfWorkspaceBase):
             return None
         return next((ov for ov in page.overlays if ov.id == sel_id), None)
 
+    def _selected_form_field(self) -> PdfFormFieldState | None:
+        page = self._current_page()
+        sel_id = self.canvas.selected_form_field_id
+        if page is None or sel_id is None:
+            return None
+        return next((f for f in page.form_fields if f.field_id == sel_id), None)
+
     def _render_current_page(self, *, preserve_view: bool) -> None:
         page = self._current_page()
         if page is None or self.session is None or self.host is None:
@@ -2082,6 +2381,7 @@ class PdfEditorWidget(PdfWorkspaceBase):
             cached_img,
             self._render_scale,
             page.overlays,
+            form_fields=page.form_fields,
             invalid_ids=set(self._overlay_errors.keys()),
             preserve_view=preserve_view,
         )
@@ -2116,6 +2416,7 @@ class PdfEditorWidget(PdfWorkspaceBase):
                 img,
                 self._render_scale,
                 cur_page.overlays,
+                form_fields=cur_page.form_fields,
                 invalid_ids=set(self._overlay_errors.keys()),
                 preserve_view=True,
             )
@@ -2185,6 +2486,7 @@ class PdfEditorWidget(PdfWorkspaceBase):
         page = self._current_page()
         if page is None or self.session is None:
             return None
+        self._flush_pending_history()
         updated_page = self.session.add_overlay(page.page_id, ov)
         self._validate_single_overlay(ov, updated_page)
         self.history.push(self.session.pages, history_label)
@@ -2456,7 +2758,7 @@ class PdfEditorWidget(PdfWorkspaceBase):
         page = self._current_page()
         if page is None or self.session is None:
             return
-        self._flush_text_history()
+        self._flush_pending_history()
         self.canvas.cancel_drag(emit=False)
         self.session.rotate_page(page.page_id, turns=1)
         self.history.push(self.session.pages, "Поворот страницы PDF")
@@ -2470,8 +2772,103 @@ class PdfEditorWidget(PdfWorkspaceBase):
             self.text_edit.selectAll()
 
     def _on_canvas_overlay_selected(self, overlay_id: str | None) -> None:
-        self._flush_text_history()
+        self._flush_pending_history()
         self._sync_text_inspector()
+        self._sync_form_inspector()
+
+    def _focus_form_text_editor(self, field_id: str) -> None:
+        self.canvas.select_form_field(field_id, emit=False)
+        self._sync_ui_state()
+        if self.form_text_edit.isEnabled():
+            self.form_text_edit.setFocus()
+            self.form_text_edit.selectAll()
+
+    def _on_canvas_form_field_selected(self, field_id: str | None) -> None:
+        self._flush_pending_history()
+        self._sync_text_inspector()
+        self._sync_form_inspector()
+
+    def _on_form_combo_changed(self, idx: int) -> None:
+        if self._syncing or idx < 0:
+            return
+        field_id = self.form_field_combo.itemData(idx)
+        if not isinstance(field_id, str) or field_id == self.canvas.selected_form_field_id:
+            return
+        self._flush_pending_history()
+        self.canvas.select_form_field(field_id, emit=False)
+        self._sync_text_inspector()
+        self._sync_form_inspector()
+
+    def toggle_form_checkbox(self, field_id: str) -> None:
+        if self.session is None or self._closed:
+            return
+        self._flush_pending_history()
+        try:
+            updated_page = self.session.toggle_checkbox_field(field_id)
+        except (KeyError, ValueError) as exc:
+            if self.host is not None:
+                self.host.show_error(str(exc))
+            return
+        self.history.push(self.session.pages, "Переключение флажка формы")
+        self.canvas.set_form_fields(updated_page.form_fields)
+        self.canvas.select_form_field(field_id, emit=False)
+        self._sync_ui_state()
+        self.stateChanged.emit()
+
+    def _on_form_checkbox_widget_toggled(self, checked: bool) -> None:
+        if self._syncing or self.session is None:
+            return
+        field = self._selected_form_field()
+        if (
+            field is None
+            or field.field_kind != "checkbox"
+            or not field.editable
+            or not field.on_state
+        ):
+            return
+        target_val = field.on_state if checked else field.off_state
+        if target_val == field.value:
+            return
+        self._flush_pending_history()
+        try:
+            updated_page = self.session.set_form_field_value(field.field_id, target_val)
+        except (KeyError, ValueError) as exc:
+            if self.host is not None:
+                self.host.show_error(str(exc))
+            self._sync_form_inspector()
+            return
+        self.history.push(self.session.pages, "Изменение флажка формы")
+        self.canvas.set_form_fields(updated_page.form_fields)
+        self._sync_ui_state()
+        self.stateChanged.emit()
+
+    def _on_form_text_edited(self) -> None:
+        if self._syncing or self.session is None:
+            return
+        field = self._selected_form_field()
+        if field is None or field.field_kind != "text" or not field.editable:
+            return
+        new_val = self.form_text_edit.toPlainText()
+        if new_val == field.value:
+            return
+        try:
+            updated_page = self.session.set_form_field_value(field.field_id, new_val)
+        except (KeyError, ValueError):
+            return
+        self._form_text_dirty_for_history = True
+        self._form_text_commit_timer.start()
+        self.canvas.set_form_fields(updated_page.form_fields)
+        self._sync_status_and_errors()
+        self.stateChanged.emit()
+
+    def _flush_form_text_history(self) -> None:
+        self._form_text_commit_timer.stop()
+        if not self._form_text_dirty_for_history or self.session is None:
+            self._form_text_dirty_for_history = False
+            return
+        self._form_text_dirty_for_history = False
+        self.history.push(self.session.pages, "Заполнение поля формы")
+        self.stateChanged.emit()
 
     def _on_overlay_moved_or_resized(
         self, overlay_id: str, updated_overlay: PdfOverlay, label: str
@@ -2659,7 +3056,7 @@ class PdfEditorWidget(PdfWorkspaceBase):
         self.stateChanged.emit()
 
     def undo(self) -> None:
-        self._flush_text_history()
+        self._flush_pending_history()
         step = self.history.undo()
         if step is None:
             return
@@ -2667,7 +3064,7 @@ class PdfEditorWidget(PdfWorkspaceBase):
         self._apply_history_snapshot(pages, f"Отменено: {label}" if label else "Отменено.")
 
     def redo(self) -> None:
-        self._flush_text_history()
+        self._flush_pending_history()
         step = self.history.redo()
         if step is None:
             return
@@ -2747,6 +3144,107 @@ class PdfEditorWidget(PdfWorkspaceBase):
         finally:
             self._syncing = False
 
+    def _sync_form_inspector(self) -> None:
+        self._syncing = True
+        try:
+            page = self._current_page()
+            fields = page.form_fields if page is not None else ()
+            total_doc_fields = (
+                sum(len(pg.form_fields) for pg in self.session.pages)
+                if self.session is not None
+                else 0
+            )
+            self.form_field_combo.clear()
+            if self.session is None or not fields:
+                if self.session is None:
+                    self.form_summary_label.setText("Поля формы не обнаружены.")
+                elif total_doc_fields > 0:
+                    self.form_summary_label.setText(
+                        f"На этой странице нет полей (в документе: {total_doc_fields})."
+                    )
+                else:
+                    self.form_summary_label.setText("Поля формы (AcroForm) в PDF не обнаружены.")
+                self.form_field_combo.setEnabled(False)
+                self.form_field_meta_label.setText("")
+                self.form_text_edit.clear()
+                self.form_text_edit.setEnabled(False)
+                self.form_checkbox_control.setChecked(False)
+                self.form_checkbox_control.setEnabled(False)
+                self.form_checkbox_control.hide()
+                self.form_readonly_label.hide()
+                return
+
+            editable_count = sum(1 for f in fields if f.editable)
+            self.form_summary_label.setText(
+                f"На странице полей: {len(fields)} (доступно для редактирования: {editable_count})."
+            )
+            self.form_field_combo.setEnabled(True)
+            _kind_ru = {
+                "text": "Текст",
+                "checkbox": "Флажок",
+                "radio": "Переключатель",
+                "combobox": "Список",
+                "listbox": "Список",
+                "signature": "Подпись",
+                "button": "Кнопка",
+                "unknown": "Поле",
+            }
+            for f in fields:
+                tag = "" if f.editable else " [только чтение]"
+                self.form_field_combo.addItem(
+                    f"{f.display_title} ({_kind_ru.get(f.field_kind, f.field_kind)}){tag}",
+                    f.field_id,
+                )
+
+            sel_id = self.canvas.selected_form_field_id
+            idx = self.form_field_combo.findData(sel_id) if sel_id is not None else -1
+            if idx < 0:
+                idx = 0
+                sel_id = self.form_field_combo.itemData(0)
+                if isinstance(sel_id, str):
+                    self.canvas.select_form_field(sel_id, emit=False)
+            self.form_field_combo.setCurrentIndex(max(0, idx))
+
+            field = next((f for f in fields if f.field_id == sel_id), None)
+            if field is None:
+                self.form_field_meta_label.setText("")
+                self.form_text_edit.setEnabled(False)
+                self.form_checkbox_control.hide()
+                self.form_readonly_label.hide()
+                return
+
+            linked = self.session.linked_form_field_count(field.field_id) if self.session else 1
+            meta_parts = [f"Имя: {field.field_name}"]
+            if linked > 1:
+                meta_parts.append(f"связанных виджетов: {linked}")
+            if field.export_states:
+                meta_parts.append(f"состояния: {', '.join(field.export_states)}")
+            self.form_field_meta_label.setText(" · ".join(meta_parts))
+
+            if field.field_kind == "checkbox":
+                self.form_text_edit.hide()
+                self.form_text_edit.setEnabled(False)
+                self.form_checkbox_control.show()
+                self.form_checkbox_control.setEnabled(field.editable)
+                self.form_checkbox_control.setChecked(field.is_checked)
+                state_desc = field.value or field.off_state
+                self.form_checkbox_control.setText(f"Отмечено (состояние: {state_desc})")
+            else:
+                self.form_checkbox_control.hide()
+                self.form_checkbox_control.setEnabled(False)
+                self.form_text_edit.show()
+                self.form_text_edit.setEnabled(field.editable and field.field_kind == "text")
+                if self.form_text_edit.toPlainText() != field.value:
+                    self.form_text_edit.setPlainText(field.value)
+
+            if not field.editable and field.read_only_reason:
+                self.form_readonly_label.setText(f"⚠ {field.read_only_reason}")
+                self.form_readonly_label.show()
+            else:
+                self.form_readonly_label.hide()
+        finally:
+            self._syncing = False
+
     def _sync_status_and_errors(self) -> None:
         sel = self._selected_overlay()
         if sel is not None and sel.id in self._overlay_errors:
@@ -2779,14 +3277,21 @@ class PdfEditorWidget(PdfWorkspaceBase):
             set_widget_property(self.status_label, "status", "error")
         else:
             total_overlays = sum(len(pg.overlays) for pg in self.session.pages)
+            modified_forms = sum(
+                1
+                for pg in self.session.pages
+                for f in pg.form_fields
+                if f.editable and f.is_modified
+            )
             src_name = self.session.sources[0].path.name
             extra_note = (
                 " (старые PNG-шаги истории освобождены по лимиту памяти)"
                 if self.history.evicted_by_bytes
                 else ""
             )
+            form_note = f" · полей формы изменено: {modified_forms}" if modified_forms else ""
             self.status_label.setText(
-                f"✓ Документ: {src_name} · страниц: {self.session.page_count} · элементов: {total_overlays}{extra_note}."
+                f"✓ Документ: {src_name} · страниц: {self.session.page_count} · элементов: {total_overlays}{form_note}{extra_note}."
             )
             set_widget_property(self.status_label, "status", "ok")
 
@@ -2810,6 +3315,7 @@ class PdfEditorWidget(PdfWorkspaceBase):
             self.whiteout_tool_button,
             self.stamp_tool_button,
             self.ink_tool_button,
+            self.form_tool_button,
             self.stamp_check_button,
             self.stamp_cross_button,
             self.stamp_date_button,
@@ -2820,12 +3326,13 @@ class PdfEditorWidget(PdfWorkspaceBase):
         ):
             btn.setEnabled(has_session)
         self._sync_text_inspector()
+        self._sync_form_inspector()
         self._sync_status_and_errors()
 
     def save_document(self, *, close_on_success: bool = False) -> bool:
         if self.host is None or self._closed:
             return False
-        self._flush_text_history()
+        self._flush_pending_history()
         if self.session is None:
             self.host._pending_close_after_export = False
             self.host.show_error("Сначала откройте локальный PDF-документ.")

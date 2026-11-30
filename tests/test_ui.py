@@ -3188,3 +3188,185 @@ def test_pdf_editor_ui_ink_signature_pad_png_signature_and_history_byte_budget(
 
     window.close()
     qtbot.waitUntil(lambda: window._closed, timeout=10000)
+
+
+def test_pdf_editor_ui_acroform_detect_edit_cyrillic_toggle_checkbox_undo_redo_and_export(
+    qtbot, tmp_path, monkeypatch
+):
+    errors: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: errors.append(a[-1]))
+
+    src_pdf = tmp_path / "ui_acroform_src.pdf"
+    doc = pymupdf.open()
+    doc.new_page(width=500, height=600)
+    doc.new_page(width=500, height=600)
+    p0_raw, p1_raw = doc[0], doc[1]
+    for kind, name, rect, val, flags, choices in (
+        (pymupdf.PDF_WIDGET_TYPE_TEXT, "applicant_name", (40, 40, 320, 72), "Старое", 0, None),
+        (pymupdf.PDF_WIDGET_TYPE_CHECKBOX, "agree_terms", (40, 100, 64, 124), False, 0, None),
+        (
+            pymupdf.PDF_WIDGET_TYPE_TEXT,
+            "ro_code",
+            (40, 150, 240, 180),
+            "FIXED-123",
+            pymupdf.PDF_FIELD_IS_READ_ONLY,
+            None,
+        ),
+        (
+            pymupdf.PDF_WIDGET_TYPE_COMBOBOX,
+            "city_choice",
+            (40, 200, 240, 230),
+            "Москва",
+            0,
+            ["Москва", "Казань"],
+        ),
+        (pymupdf.PDF_WIDGET_TYPE_TEXT, "shared_doc_num", (40, 310, 240, 340), "InitNum", 0, None),
+    ):
+        wg = pymupdf.Widget()
+        wg.field_type = kind
+        wg.field_name = name
+        wg.rect = pymupdf.Rect(*rect)
+        wg.field_value = val
+        if flags:
+            wg.field_flags = flags
+        if choices:
+            wg.choice_values = choices
+        if kind == pymupdf.PDF_WIDGET_TYPE_TEXT:
+            wg.text_fontsize = 14
+        p0_raw.add_widget(wg)
+    wg_s1 = pymupdf.Widget()
+    wg_s1.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+    wg_s1.field_name = "shared_doc_num"
+    wg_s1.rect = pymupdf.Rect(40, 40, 240, 70)
+    wg_s1.field_value = "InitNum"
+    p1_raw.add_widget(wg_s1)
+    raw_bytes = doc.tobytes()
+    doc.close()
+
+    d2 = pymupdf.open(stream=raw_bytes, filetype="pdf")
+    d2_p0, d2_p1 = d2[0], d2[1]
+    ws_p0 = list(d2_p0.widgets() or ())
+    ws_p1 = list(d2_p1.widgets() or ())
+    wg_s0 = next(w for w in ws_p0 if w.field_name == "shared_doc_num")
+    wg_s1_ref = next(w for w in ws_p1 if w.field_name == "shared_doc_num")
+    wg_cb = next(w for w in ws_p0 if w.field_name == "agree_terms")
+    parent_xref = d2.get_new_xref()
+    d2.update_object(
+        parent_xref,
+        f"<< /FT /Tx /T (shared_doc_num) /V (InitNum) /Kids [{wg_s0.xref} 0 R {wg_s1_ref.xref} 0 R] >>",
+    )
+    for wx in (wg_s0.xref, wg_s1_ref.xref):
+        d2.xref_set_key(wx, "Parent", f"{parent_xref} 0 R")
+        d2.xref_set_key(wx, "T", "null")
+        d2.xref_set_key(wx, "FT", "null")
+        d2.xref_set_key(wx, "V", "null")
+    ap_yes = d2.xref_get_key(wg_cb.xref, "AP/N/Yes")[1]
+    ap_off = d2.xref_get_key(wg_cb.xref, "AP/N/Off")[1]
+    d2.xref_set_key(wg_cb.xref, "AP/N", f"<< /Approved {ap_yes} /Off {ap_off} >>")
+    others = [str(w.xref) + " 0 R" for w in ws_p0 if w.field_name != "shared_doc_num"]
+    d2.xref_set_key(d2.pdf_catalog(), "AcroForm/Fields", f"[{' '.join(others)} {parent_xref} 0 R]")
+    d2.save(src_pdf)
+    d2.close()
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.show()
+    qtbot.waitExposed(window)
+    assert window.set_mode(MODE_PDF)
+    pdf_ws = window.pdf_workspace
+    pdf_ws.resize(1120, 780)
+    QApplication.processEvents()
+
+    assert pdf_ws.open_pdf(src_pdf, force=True)
+    qtbot.waitUntil(
+        lambda: (
+            pdf_ws.session is not None
+            and pdf_ws.canvas._pixmap_item is not None
+            and not window.tasks
+        ),
+        timeout=20000,
+    )
+
+    p0 = pdf_ws.session.pages[0]
+    assert len(p0.form_fields) == 5
+    assert len(pdf_ws.canvas.form_field_items) == 5
+    f_name = next(f for f in p0.form_fields if f.field_name == "applicant_name")
+    f_cb = next(f for f in p0.form_fields if f.field_name == "agree_terms")
+    f_ro = next(f for f in p0.form_fields if f.field_name == "ro_code")
+    f_combo = next(f for f in p0.form_fields if f.field_name == "city_choice")
+    f_shared0 = next(f for f in p0.form_fields if f.field_name == "shared_doc_num")
+
+    # 1. Click the checkbox directly on canvas in «Поля формы» mode to toggle Approved / Off.
+    qtbot.mouseClick(pdf_ws.form_tool_button, Qt.MouseButton.LeftButton)
+    assert pdf_ws.canvas.tool_mode == "form"
+    cb_vp = pdf_ws.canvas.mapFromScene(
+        QPointF(f_cb.x_pt + f_cb.width_pt / 2, f_cb.y_pt + f_cb.height_pt / 2)
+    )
+    qtbot.mouseClick(pdf_ws.canvas.viewport(), Qt.MouseButton.LeftButton, pos=cb_vp)
+    assert pdf_ws.session.get_form_field(f_cb.field_id)[1].value == "Approved"
+    assert pdf_ws.form_checkbox_control.isChecked()
+    assert pdf_ws.is_dirty() and window.undo_button.isEnabled()
+
+    # 2. Click the text field directly on canvas to focus inspector & type Cyrillic text.
+    name_vp = pdf_ws.canvas.mapFromScene(
+        QPointF(f_name.x_pt + f_name.width_pt / 2, f_name.y_pt + f_name.height_pt / 2)
+    )
+    qtbot.mouseClick(pdf_ws.canvas.viewport(), Qt.MouseButton.LeftButton, pos=name_vp)
+    assert pdf_ws.canvas.selected_form_field_id == f_name.field_id
+    assert pdf_ws.form_text_edit.isEnabled() and pdf_ws.form_text_edit.hasFocus()
+
+    # Native Ctrl+Z inside focused form_text_edit stays local to Qt text editor.
+    depth_before_typing = pdf_ws.history.undo_depth
+    qtbot.keyClicks(pdf_ws.form_text_edit, " 123")
+    window._shortcut_undo()
+    assert pdf_ws.history.undo_depth >= depth_before_typing
+
+    pdf_ws.form_text_edit.setPlainText("Сидоров Иван ЇїЄєҐґ №3")
+    pdf_ws._flush_form_text_history()
+    assert pdf_ws.session.get_form_field(f_name.field_id)[1].value == "Сидоров Иван ЇїЄєҐґ №3"
+
+    # 3. Edit linked shared_doc_num field on page 1 -> synced onto page 2 too.
+    shared_vp = pdf_ws.canvas.mapFromScene(
+        QPointF(f_shared0.x_pt + f_shared0.width_pt / 2, f_shared0.y_pt + f_shared0.height_pt / 2)
+    )
+    qtbot.mouseClick(pdf_ws.canvas.viewport(), Qt.MouseButton.LeftButton, pos=shared_vp)
+    pdf_ws.form_text_edit.setPlainText("ОБЩ-777")
+    pdf_ws._flush_form_text_history()
+    f_shared1 = next(
+        f for f in pdf_ws.session.pages[1].form_fields if f.field_name == "shared_doc_num"
+    )
+    assert pdf_ws.session.get_form_field(f_shared1.field_id)[1].value == "ОБЩ-777"
+
+    # Undo & Redo cleanly revert and restore linked form edits.
+    window.undo_button.click()
+    assert pdf_ws.session.get_form_field(f_shared1.field_id)[1].value == "InitNum"
+    window.redo_button.click()
+    assert pdf_ws.session.get_form_field(f_shared1.field_id)[1].value == "ОБЩ-777"
+
+    # 4. Selecting read-only / choice fields disables input and explains the limitation in Russian.
+    for ro in (f_ro, f_combo):
+        idx = pdf_ws.form_field_combo.findData(ro.field_id)
+        assert idx >= 0
+        pdf_ws.form_field_combo.setCurrentIndex(idx)
+        assert not pdf_ws.form_text_edit.isEnabled()
+        assert pdf_ws.form_readonly_label.isVisible()
+
+    # 5. Export and verify persisted AcroForm values & Cyrillic appearance without flattening.
+    out_pdf = tmp_path / "ui_acroform_out.pdf"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(out_pdf), ""))
+    assert pdf_ws.save_document()
+    qtbot.waitUntil(lambda: out_pdf.exists() and not window.tasks, timeout=20000)
+    assert not errors
+    assert not pdf_ws.is_dirty()
+
+    with pymupdf.open(out_pdf) as check:
+        ws0 = {w.field_name: w for w in (check[0].widgets() or ())}
+        ws1 = {w.field_name: w for w in (check[1].widgets() or ())}
+        assert ws0["applicant_name"].field_value == "Сидоров Иван ЇїЄєҐґ №3"
+        assert ws0["agree_terms"].field_value == "Approved"
+        assert ws0["shared_doc_num"].field_value == "ОБЩ-777"
+        assert ws1["shared_doc_num"].field_value == "ОБЩ-777"
+        assert "Сидоров Иван ЇїЄєҐґ №3" in check[0].get_text("text", flags=0)
+
+    window.close()
+    qtbot.waitUntil(lambda: window._closed, timeout=10000)
