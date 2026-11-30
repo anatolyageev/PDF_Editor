@@ -60,7 +60,7 @@ This backlog breaks down the planned v0.2+ design improvements and PDF writing/e
 | `T-13` | M3 · PDF Editor Mode | Add interactive PDF form (`AcroForm`) field detection, editing, and export | `DONE` | `T-11` |
 | `T-14` | M3 · PDF Editor Mode | Add in-memory PDF password unlock and non-destructive page operations | `DONE` | `T-11`, `T-12`, `T-13` |
 | `T-16` | M4 · Productivity | Add `.cardprint` project save/load preserving parameters and annotations | `DONE` | `T-08`, `T-21` |
-| `T-15` | M4 · Productivity | Add verified/user size presets and multi-card / multi-page A4 layout support | `TODO` | `T-06`, `T-16` |
+| `T-15` | M4 · Productivity | Add verified/user size presets and multi-card / multi-page A4 layout support | `DONE` | `T-06`, `T-16` |
 | `T-17` | M4 · Productivity | Add direct printing with explicit scale and printable-area handling | `TODO` | `T-06`, `T-11` |
 | `T-22` | M4 · Productivity | Improve contour detection with an artificial benchmark | `TODO` | `T-19` |
 
@@ -443,7 +443,7 @@ This backlog breaks down the planned v0.2+ design improvements and PDF writing/e
 
 ### `T-15`: Add verified/user size presets and multi-card / multi-page A4 layout support
 
-- **Status:** `TODO`
+- **Status:** `DONE` (2026-11-30)
 - **Depends on:** `T-06`, `T-16`
 - **Goal:** Expand Mode 1 beyond strictly 2 sides (`front`/`back`) with common document presets and configurable multi-card / multi-page A4 layouts.
 - **Target files:**
@@ -463,6 +463,12 @@ This backlog breaks down the planned v0.2+ design improvements and PDF writing/e
 - **Verification:**
   - `uv run pytest -q tests/test_geometry.py tests/test_export.py tests/test_ui.py`
   - `uv run pytest -q && uv run ruff check src tests scripts && uv run ruff format --check src tests scripts`
+
+Observed T-15 verification (2026-11-30): geometry/export/project checks **86 passed**;
+post-fix multi-card/preset/page/PNG GUI checks **4 passed**; full `uv run pytest -q`
+**199 passed**, **1 warning** in the summary plus a shutdown warning (the previously
+recorded `BytesIO` finalization issue). Ruff lint passed; **29 files** passed format
+checking. Qt used `offscreen`; native platform/printer verification was not performed.
 
 ---
 

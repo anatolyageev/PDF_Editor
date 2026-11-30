@@ -134,7 +134,7 @@ def test_reloaded_source_must_still_fit_saved_corners(project_setup):
 @pytest.mark.parametrize(
     "mutate",
     [
-        lambda d: d.update(version=2),
+        lambda d: d.update(version=3),
         lambda d: d.update(version=True),
         lambda d: d.update(password="secret"),
         lambda d: d["layout"].update(gap_mm=float("nan")),
@@ -198,7 +198,7 @@ def test_project_and_source_guards_with_aliases_and_explicit_save(project_setup,
         overwrite=True,
         original_guard=guard,
     )
-    assert read_project(path)["version"] == 1
+    assert read_project(path)["version"] == 2
 
 
 def test_failed_save_does_not_replace_target_or_leave_staging(project_setup, monkeypatch):
@@ -312,3 +312,74 @@ def test_save_as_replaces_project_symlink_with_paths_relative_to_output_director
     np.testing.assert_array_equal(
         loaded.snapshot.cards[0][1].original, snapshot.cards[0][1].original
     )
+
+
+def test_v1_migration_preserves_legacy_geometry_and_ids(project_setup):
+    from cardprint.geometry import arrange
+
+    path, snapshot, identity = project_setup
+    legacy = json.loads(path.read_text())
+    legacy["version"] = 1
+    legacy["sheet_id"] = legacy.pop("sheet_ids")[0]
+    legacy.pop("presets")
+    legacy["layout"].pop("multi_page")
+    legacy["layout"].pop("columns")
+    for annotation in legacy["annotations"]:
+        annotation.pop("sheet_id")
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    loaded = load_project(path)
+    assert loaded.snapshot.sheet_ids == ("a4-1",)
+    assert loaded.snapshot.annotations == snapshot.annotations
+    assert loaded.snapshot.layout == snapshot.layout
+    sizes = {side: card.size.resolve((60, 100)) for side, card in snapshot.cards}
+    assert arrange(sizes, loaded.snapshot.layout) == arrange(sizes, snapshot.layout)
+    assert loaded.identity.data["pages"] == identity.data["pages"]
+    saved = save_project(loaded.snapshot, path, identity=loaded.identity, overwrite=True)
+    assert saved.data["version"] == 2
+    assert saved.data["sources"] == identity.data["sources"]
+
+
+def test_v2_multiple_slots_pages_annotations_presets_and_shared_originals(project_setup):
+    from cardprint.geometry import SizePreset
+
+    path, snapshot, identity = project_setup
+    card = snapshot.cards[0][1]
+    slots = tuple((f"slot-{index}", card) for index in range(10))
+    annotation = replace(snapshot.annotations[0], sheet_id="a4-second")
+    preset = SizePreset("my-size", "Моё фото", 45, 75, "portrait")
+    state = WorkspaceSnapshot(
+        slots,
+        Layout("grid", gap_mm=5, multi_page=True, columns=3),
+        (annotation,),
+        ("a4-1", "a4-second"),
+        (preset,),
+    )
+    save_project(state, path, identity=identity, overwrite=True)
+    loaded = load_project(path)
+    assert [side for side, _ in loaded.snapshot.cards] == [side for side, _ in slots]
+    assert len({id(card.original) for _, card in loaded.snapshot.cards}) == 1
+    assert loaded.snapshot.sheet_ids == state.sheet_ids
+    assert loaded.snapshot.annotations == state.annotations
+    assert loaded.snapshot.presets == state.presets
+    assert loaded.snapshot.layout == state.layout
+    data = read_project(path)
+    data["annotations"][0]["sheet_id"] = "missing"
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError):
+        read_project(path)
+
+
+def test_v2_rejects_insufficient_pages_and_original_memory_budget(project_setup, monkeypatch):
+    import cardprint.project as module
+
+    path, snapshot, _ = project_setup
+    data = read_project(path)
+    data["layout"].update(template="list", multi_page=True)
+    data["slots"] = [dict(data["slots"][0], id=f"slot-{i}") for i in range(10)]
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="недостаточно листов"):
+        read_project(path)
+    save_project(snapshot, path, overwrite=True)
+    monkeypatch.setattr(module, "MAX_ORIGINAL_BYTES", 1)
+    with pytest.raises(ValueError, match="лимит памяти"):
+        load_project(path)

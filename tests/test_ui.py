@@ -3944,3 +3944,171 @@ def test_card_project_password_retry_cancel_and_reassignment(qtbot, tmp_path, mo
     assert window.current_workspace_snapshot() == before
     window.close()
     assert not window._project_credentials
+
+
+def test_multi_card_grid_pages_annotations_undo_project_and_pdf(
+    qtbot, tmp_path, synthetic_card, monkeypatch
+):
+    window, controller = _setup_front_with_controller(qtbot, tmp_path, synthetic_card)
+    errors = []
+    monkeypatch.setattr(window, "show_error", errors.append)
+    window.template.setCurrentIndex(window.template.findData("grid"))
+    window.multi_page.setChecked(True)
+    controller.drain()
+    window.duplicate_active_card(8)
+    controller.drain()
+    assert len(window.cards) == 9
+    assert len(window.sheet_ids) == len(window.sheets) == 2
+    assert [len(sheet.placements) for sheet in window.sheets] == [8, 1]
+    assert len({id(card.original) for card in window.cards.values()}) == 1
+    assert len({id(card.rendered) for card in window.cards.values()}) == 1
+    ids = tuple(window.sheet_ids)
+    slot_ids = tuple(window.cards)
+    window.place_text_at(20, 20)
+    controller.drain()
+    window.text_content.setPlainText("Копия верна!")
+    first_annotation = window.annotations[0]
+    before_switch = window.current_workspace_snapshot()
+    window.sheet_selector.setCurrentIndex(1)
+    controller.drain()
+    assert window.current_workspace_snapshot() == before_switch
+    assert window.sheet_selector.currentData() == ids[1]
+    assert not window.sheet.annotations
+    second_annotation = window.add_watermark_preset()
+    controller.drain()
+    assert second_annotation.sheet_id == ids[1]
+    assert window.sheet.annotations == (second_annotation,)
+    window.remove_sheet_page()
+    controller.drain()
+    assert len(window.cards) == 8
+    assert window.sheet_ids == [ids[0]]
+    assert window.annotations == [first_annotation]
+    window.undo()
+    controller.drain()
+    assert tuple(window.sheet_ids) == ids
+    assert tuple(window.cards) == slot_ids
+    assert second_annotation in window.annotations
+    assert len({id(c.rendered) for c in window.cards.values()}) == 1
+    window.redo()
+    controller.drain()
+    assert len(window.sheet_ids) == 1
+    window.undo()
+    controller.drain()
+    project = tmp_path / "grid.cardprint"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(project), ""))
+    assert window.save_card_project()
+    controller.drain()
+    assert not window.is_cards_dirty()
+    assert window.open_card_project(project)
+    controller.drain()
+    assert tuple(window.sheet_ids) == ids
+    assert tuple(window.cards) == slot_ids
+    assert len({id(c.rendered) for c in window.cards.values()}) == 1
+    assert not window.is_cards_dirty()
+    target = tmp_path / "grid.pdf"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(target), ""))
+    window.save("pdf")
+    controller.drain()
+    assert not errors
+    with pymupdf.open(target) as doc:
+        assert len(doc) == 2
+        assert "Копия верна" in doc[0].get_text()
+        assert "КОПИЯ ВЕРНА" not in doc[0].get_text()
+        assert "КОПИЯ ВЕРНА" in doc[1].get_text()
+        assert "Копия верна" not in doc[1].get_text()
+    window.close()
+
+
+def test_user_size_presets_orientation_and_new_slot_history(
+    qtbot, tmp_path, synthetic_card, monkeypatch
+):
+    window, controller = _setup_front_with_controller(qtbot, tmp_path, synthetic_card)
+    errors = []
+    monkeypatch.setattr(window, "show_error", errors.append)
+    window.size_mode.setCurrentIndex(window.size_mode.findData("custom"))
+    window.width.setValue(35)
+    window.height.setValue(45)
+    controller.drain()
+    window.save_size_preset("Моё фото")
+    preset = window.presets[0]
+    assert (preset.width_mm, preset.height_mm, preset.orientation) == (35, 45, "portrait")
+    window.swap_size_orientation()
+    controller.drain()
+    assert window.cards["front"].size.resolve((100, 100)) == (45, 35)
+    window.preset_selector.setCurrentIndex(1)
+    controller.drain()
+    assert window.cards["front"].size.resolve((100, 100)) == (35, 45)
+    window.add_card_slot()
+    controller.drain()
+    extra = next(side for side in window.cards if side != "front")
+    assert window.card_selector.findData(extra) >= 0
+    window.select_side(extra)
+    window.remove_side()
+    controller.drain()
+    assert extra not in window.cards
+    window.undo()
+    controller.drain()
+    assert extra in window.cards
+    assert window.original_guard.is_protected(tmp_path / "card.png")
+    assert not errors
+    window.close()
+
+
+def test_empty_sheet_add_remove_and_undo_preserves_ids(qtbot):
+    window = MainWindow()
+    qtbot.addWidget(window)
+    controller = ManualTaskController(window)
+    window.add_sheet_page()
+    controller.drain()
+    sheet_ids = tuple(window.sheet_ids)
+    assert len(sheet_ids) == 2
+    window.remove_sheet_page()
+    controller.drain()
+    assert window.sheet_ids == [sheet_ids[0]]
+    window.undo()
+    controller.drain()
+    assert tuple(window.sheet_ids) == sheet_ids
+    window.close()
+
+
+def test_multi_png_whole_set_confirmation_original_protection_and_snapshot(
+    qtbot, tmp_path, synthetic_card, monkeypatch
+):
+    window, controller = _setup_front_with_controller(qtbot, tmp_path, synthetic_card)
+    errors, prompts = [], []
+    monkeypatch.setattr(window, "show_error", errors.append)
+    window.multi_page.setChecked(True)
+    window.duplicate_active_card(4)
+    controller.drain()
+    assert len(window.sheets) == 2  # Four ID-1 rows fit on the first sheet.
+    base = tmp_path / "set.png"
+    first, second = tmp_path / "set_001.png", tmp_path / "set_002.png"
+    first.write_bytes(b"old first")
+    second.write_bytes(b"old second")
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(base), ""))
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *a: prompts.append(a[2]) or QMessageBox.StandardButton.No
+    )
+    window.save("png")
+    controller.drain()
+    assert len(prompts) == 1
+    assert str(first) in prompts[0] and str(second) in prompts[0]
+    assert first.read_bytes() == b"old first" and second.read_bytes() == b"old second"
+    assert window.checkpoints.last_export_record() is None
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Yes)
+    window.save("png")
+    controller.complete_at(0)  # Validate and capture the entire approved destination set.
+    window.duplicate_active_card(4)
+    controller.drain()
+    assert first.read_bytes().startswith(b"\x89PNG")
+    assert second.read_bytes().startswith(b"\x89PNG")
+    assert not (tmp_path / "set_003.png").exists()
+    assert window.export_path == first
+    assert window.is_cards_dirty()
+    assert len(window.sheets) == 3
+    window.register_original(second)
+    window.save("png")
+    controller.drain()
+    assert errors and "оригинал" in errors[-1]
+    assert not (tmp_path / "set_003.png").exists()
+    window.close()

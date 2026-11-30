@@ -529,3 +529,129 @@ def test_concurrent_text_exports_thread_safe(tmp_path, synthetic_card):
 
     assert len(outputs) == 8
     assert all(path.exists() for path in outputs)
+
+
+def _multiple_sheets():
+    return tuple(
+        Sheet(
+            {f"slot-{i}": Image.new("RGB", (80, 50), color)},
+            arrange({f"slot-{i}": (40, 25)}, Layout()),
+            annotations=(
+                TextAnnotation(f"ann-{i}", f"Лист {i + 1}", 20, 20, sheet_id=f"a4-{i + 1}"),
+            ),
+        )
+        for i, color in enumerate(("red", "green", "blue"))
+    )
+
+
+def test_multipage_pdf_and_numbered_png_preserve_each_page(tmp_path):
+    from cardprint.export import export_destinations, export_sheets
+
+    sheets = _multiple_sheets()
+    pdf_path = tmp_path / "pages.pdf"
+    assert export_sheets(sheets, pdf_path, "pdf") == (pdf_path,)
+    with pymupdf.open(pdf_path) as doc:
+        assert len(doc) == 3
+        for index, page in enumerate(doc):
+            assert page.rect.width / MM_TO_PT == pytest.approx(210, abs=0.001)
+            assert page.rect.height / MM_TO_PT == pytest.approx(297, abs=0.001)
+            assert f"Лист {index + 1}" in page.get_text()
+            assert all(
+                f"Лист {other + 1}" not in page.get_text() for other in range(3) if other != index
+            )
+            rect = page.get_image_rects(page.get_images()[0][0])[0]
+            assert rect.width / MM_TO_PT == pytest.approx(40, abs=0.001)
+            assert rect.height / MM_TO_PT == pytest.approx(25, abs=0.001)
+    destinations = export_sheets(sheets, tmp_path / "pages.png", "png")
+    assert [p.name for p in destinations] == ["pages_001.png", "pages_002.png", "pages_003.png"]
+    for path, sheet in zip(destinations, sheets, strict=True):
+        with Image.open(path) as result:
+            np.testing.assert_array_equal(np.array(result), np.array(render_sheet(sheet, dpi=300)))
+            assert result.info["dpi"] == pytest.approx((300, 300), abs=0.01)
+            assert result.getpixel((0, 0)) == (255, 255, 255)
+    assert export_destinations(tmp_path / "single.png", "png", 1) == (tmp_path / "single.png",)
+
+
+def test_png_set_preflight_guards_all_destinations_and_aliases(tmp_path):
+    from cardprint.export import export_destinations, export_sheets
+
+    sheets = _multiple_sheets()
+    target = tmp_path / "set.png"
+    destinations = export_destinations(target, "png", 3)
+    destinations[1].write_bytes(b"existing")
+    guard = OriginalGuard()
+    with pytest.raises(FileExistsError):
+        export_sheets(sheets, target, "png", original_guard=guard)
+    assert not destinations[0].exists()
+    guard.register(destinations[1])
+    with pytest.raises(OriginalOverwriteError):
+        export_sheets(
+            sheets, target, "png", overwrite_paths=(destinations[1],), original_guard=guard
+        )
+    assert destinations[1].read_bytes() == b"existing"
+    destinations[0].symlink_to(destinations[1])
+    with pytest.raises(ValueError, match="один и тот же"):
+        export_sheets(
+            sheets, target, "png", overwrite_paths=destinations, original_guard=OriginalGuard()
+        )
+    assert not list(tmp_path.glob(".cardprint-*"))
+
+
+def test_png_set_staging_failure_preserves_entire_existing_set(tmp_path, monkeypatch):
+    import cardprint.export as module
+
+    destinations = module.export_destinations(tmp_path / "set.png", "png", 3)
+    for path in destinations:
+        path.write_bytes(b"existing")
+    original_validate = module._validate_staged_png
+    calls = []
+
+    def fail_second(path):
+        calls.append(path)
+        if len(calls) == 2:
+            raise ValueError("broken staged PNG")
+        original_validate(path)
+
+    monkeypatch.setattr(module, "_validate_staged_png", fail_second)
+    with pytest.raises(ValueError, match="broken staged PNG"):
+        module.export_sheets(
+            _multiple_sheets(), tmp_path / "set.png", "png", overwrite_paths=destinations
+        )
+    assert all(p.read_bytes() == b"existing" for p in destinations)
+    assert not list(tmp_path.glob(".cardprint-*"))
+
+
+def test_png_set_partial_publish_reports_written_files_and_keeps_new_collision(
+    tmp_path, monkeypatch
+):
+    import cardprint.export as module
+
+    target = tmp_path / "set.png"
+    destinations = module.export_destinations(target, "png", 3)
+    destinations[0].write_bytes(b"old first")
+    destinations[2].write_bytes(b"old third")
+    original_write = module.atomic_write_file
+    calls = []
+
+    def publish(path, *args, **kwargs):
+        # All three complete PNGs must already be staged before the first publication.
+        if not calls:
+            assert len(list(tmp_path.glob(".cardprint-set-*.tmp"))) == 3
+        calls.append(path)
+        result = original_write(path, *args, **kwargs)
+        if len(calls) == 1:
+            destinations[1].write_bytes(b"late external file")
+        return result
+
+    monkeypatch.setattr(module, "atomic_write_file", publish)
+    with pytest.raises(module.PartialExportError) as caught:
+        module.export_sheets(
+            _multiple_sheets(), target, "png", overwrite_paths=(destinations[0], destinations[2])
+        )
+    assert caught.value.written_paths == (destinations[0],)
+    assert caught.value.failed_path == destinations[1]
+    assert str(destinations[0]) in str(caught.value)
+    assert destinations[0].read_bytes().startswith(b"\x89PNG")
+    assert destinations[1].read_bytes() == b"late external file"
+    assert destinations[2].read_bytes() == b"old third"
+    assert not list(tmp_path.glob(".cardprint-*"))

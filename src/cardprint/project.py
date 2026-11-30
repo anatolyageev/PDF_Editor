@@ -1,7 +1,7 @@
-"""Version 1 CardPrint projects: bounded JSON, parameter-only persistence, staged loading.
+"""Versioned CardPrint projects: bounded JSON, parameter-only persistence, staged loading.
 
-IDs are retained on relink and Save As. Slots front/back and sheet a4-1 are stable
-v1 identities; future multi-sheet formats must migrate explicitly. No credentials
+IDs are retained on relink and Save As. V1 front/back projects migrate explicitly
+to v2 slot collections, stable sheet IDs, page-local annotations and size presets. No credentials
 or image data are serialized. Call disk/render operations outside the GUI thread.
 """
 
@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -24,7 +25,17 @@ from .export import (
     get_default_original_guard,
 )
 from .fonts import layout_text_annotation
-from .geometry import CardSize, Layout, TextAnnotation, arrange, quad_size, validate_quad
+from .geometry import (
+    MAX_SHEETS,
+    MAX_SLOTS,
+    CardSize,
+    Layout,
+    SizePreset,
+    TextAnnotation,
+    arrange_pages,
+    quad_size,
+    validate_quad,
+)
 from .imaging import Source, load_source
 from .model import CardSnapshot, WorkspaceSnapshot
 from .pdf_worker import (
@@ -35,7 +46,8 @@ from .pdf_worker import (
     get_default_pdf_worker,
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+MAX_ORIGINAL_BYTES = 512 * 1024 * 1024
 MAX_PROJECT_BYTES = 2 * 1024 * 1024
 MAX_SOURCES = 128
 MAX_PAGES = 512
@@ -86,13 +98,29 @@ def _items(value, limit):
 
 def validate_project(data):
     """Validate all JSON before source access. Reject unknown fields and versions."""
-    _keys(data, "format version sheet_id sources pages slots layout annotations")
+    if not isinstance(data, dict) or type(data.get("version")) is not int:
+        raise _invalid()
+    if data["version"] == 1:
+        data = migrate_v1(data)
+    if data["version"] != SCHEMA_VERSION:
+        raise ValueError("Версия проекта не поддерживается. Обновите приложение.")
+    _keys(data, "format version sheet_ids sources pages slots layout annotations presets")
     if data["format"] != "cardprint":
         raise _invalid()
-    if type(data["version"]) is not int or data["version"] != SCHEMA_VERSION:
-        raise ValueError("Версия проекта не поддерживается. Обновите приложение.")
-    if data["sheet_id"] != "a4-1":
+    sheet_ids = _items(data["sheet_ids"], MAX_SHEETS)
+    if not sheet_ids or len({_string(sid) for sid in sheet_ids}) != len(sheet_ids):
         raise _invalid()
+    preset_ids = set()
+    for preset in _items(data["presets"], 64):
+        _keys(preset, "id label width_mm height_mm orientation")
+        _string(preset["id"])
+        _string(preset["label"])
+        if preset["id"] in preset_ids:
+            raise _invalid()
+        preset_ids.add(preset["id"])
+        _control_number(preset["width_mm"], 1, 400)
+        _control_number(preset["height_mm"], 1, 400)
+        SizePreset(**preset)
     source_ids, page_ids, slots, annotation_ids = set(), set(), set(), set()
     source_types = {}
     for source in _items(data["sources"], MAX_SOURCES):
@@ -125,10 +153,10 @@ def validate_project(data):
         if key in page_keys:
             raise _invalid()
         page_keys.add(key)
-    for slot in _items(data["slots"], 2):
+    for slot in _items(data["slots"], MAX_SLOTS):
         _keys(slot, "id page_id turns points radius size")
         sid = _string(slot["id"])
-        if sid not in ("front", "back") or sid in slots:
+        if sid in slots:
             raise _invalid()
         slots.add(sid)
         if _string(slot["page_id"]) not in page_ids:
@@ -152,8 +180,11 @@ def validate_project(data):
             raise _invalid()
         _control_number(size["width_mm"], 1, 400)
         _control_number(size["height_mm"], 1, 400)
-    layout = _keys(data["layout"], "template gap_mm margin_mm offset_x_mm offset_y_mm crop_marks")
-    if layout["template"] not in ("vertical", "horizontal"):
+    layout = _keys(
+        data["layout"],
+        "template gap_mm margin_mm offset_x_mm offset_y_mm crop_marks multi_page columns",
+    )
+    if layout["template"] not in ("vertical", "horizontal", "grid", "list"):
         raise _invalid()
     for name, low, high in (
         ("gap_mm", 0, 150),
@@ -163,17 +194,23 @@ def validate_project(data):
     ):
         _control_number(layout[name], low, high)
     _boolean(layout["crop_marks"])
+    _boolean(layout["multi_page"])
+    _number(layout["columns"], 1, 20, integer=True)
+    if not layout["multi_page"] and len(sheet_ids) != 1:
+        raise ValueError("Для нескольких листов включите многостраничный режим.")
     sizes = {
         slot["id"]: CardSize(**slot["size"]).resolve(quad_size(slot["points"]))
         for slot in data["slots"]
     }
-    if sizes:
-        arrange(sizes, Layout(**layout))
+    if len(arrange_pages(sizes, Layout(**layout))) > len(sheet_ids):
+        raise ValueError("В проекте недостаточно листов для всех карточек.")
     for annotation in _items(data["annotations"], MAX_ANNOTATIONS):
         _keys(
             annotation,
-            "id text x_mm y_mm font_family font_size_pt color_hex angle_deg opacity align is_watermark",
+            "id text x_mm y_mm font_family font_size_pt color_hex angle_deg opacity align is_watermark sheet_id",
         )
+        if _string(annotation["sheet_id"]) not in sheet_ids:
+            raise _invalid()
         aid = _string(annotation["id"])
         if aid in annotation_ids:
             raise _invalid()
@@ -186,6 +223,32 @@ def validate_project(data):
         _boolean(annotation["is_watermark"])
         layout_text_annotation(TextAnnotation(**annotation))
     return data
+
+
+def migrate_v1(data: dict) -> dict:
+    """Explicit lossless migration; reject unknown legacy fields before adding defaults."""
+    _keys(data, "format version sheet_id sources pages slots layout annotations")
+    if data["sheet_id"] != "a4-1":
+        raise _invalid()
+    _keys(data["layout"], "template gap_mm margin_mm offset_x_mm offset_y_mm crop_marks")
+    if data["layout"]["template"] not in ("vertical", "horizontal"):
+        raise _invalid()
+    for slot in _items(data["slots"], 2):
+        if not isinstance(slot, dict) or slot.get("id") not in ("front", "back"):
+            raise _invalid()
+    for annotation in _items(data["annotations"], MAX_ANNOTATIONS):
+        _keys(
+            annotation,
+            "id text x_mm y_mm font_family font_size_pt color_hex angle_deg opacity align is_watermark",
+        )
+    migrated = deepcopy(data)
+    migrated["version"] = SCHEMA_VERSION
+    migrated["sheet_ids"] = [migrated.pop("sheet_id")]
+    migrated["presets"] = []
+    migrated["layout"].update(multi_page=False, columns=2)
+    for annotation in migrated["annotations"]:
+        annotation["sheet_id"] = "a4-1"
+    return migrated
 
 
 def _unique_object(pairs):
@@ -269,7 +332,8 @@ def build_project(
     data = dict(
         format="cardprint",
         version=SCHEMA_VERSION,
-        sheet_id="a4-1",
+        sheet_ids=list(snapshot.sheet_ids),
+        presets=[asdict(p) for p in snapshot.presets],
         sources=[],
         pages=[],
         slots=[],
@@ -389,6 +453,7 @@ def load_project(
         resolved[sid] = (target, fp)
         local_guard.register(target, fingerprint=fp)
     needed = {s["page_id"] for s in data["slots"]}
+    original_bytes = 0
     for page in data["pages"]:
         sid, pid = page["source_id"], page["id"]
         target, fp = resolved[sid]
@@ -421,6 +486,9 @@ def load_project(
                 raise ProjectSourceIssue(sid, target, reason) from exc
         sources[pid] = source
         if pid in needed:
+            original_bytes += array.nbytes
+            if original_bytes > MAX_ORIGINAL_BYTES:
+                raise ValueError("Исходники назначенных карточек превышают лимит памяти 512 МиБ.")
             array.flags.writeable = False
             arrays[pid] = array
     for slot in data["slots"]:
@@ -443,11 +511,13 @@ def load_project(
                 ),
             )
         )
-    cards.sort(key=lambda item: ("front", "back").index(item[0]))
+    cards.sort(key=lambda item: {"front": 0, "back": 1}.get(item[0], 2))
     snapshot = WorkspaceSnapshot(
         tuple(cards),
         Layout(**data["layout"]),
         tuple(TextAnnotation(**a) for a in data["annotations"]),
+        tuple(data["sheet_ids"]),
+        tuple(SizePreset(**p) for p in data["presets"]),
     )
     for target, fp in resolved.values():
         local_guard.validate_source(target, expected=fp)

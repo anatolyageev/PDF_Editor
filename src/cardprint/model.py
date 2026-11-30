@@ -6,10 +6,15 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from .geometry import CardSize, Layout, TextAnnotation
+from .geometry import CardSize, Layout, SizePreset, TextAnnotation
 from .imaging import Source
 
 SIDE_NAMES = {"front": "Лицевая сторона", "back": "Обратная сторона"}
+
+
+def side_name(side: str) -> str:
+    return SIDE_NAMES.get(side, "Карточка")
+
 
 DEFAULT_HISTORY_MAX_ENTRIES = 50
 DEFAULT_HISTORY_MAX_BYTES = 256 * 1024 * 1024
@@ -50,6 +55,8 @@ class WorkspaceSnapshot:
     cards: tuple[tuple[str, CardSnapshot], ...] = ()
     layout: Layout = field(default_factory=Layout)
     annotations: tuple[TextAnnotation, ...] = ()
+    sheet_ids: tuple[str, ...] = ("a4-1",)
+    presets: tuple[SizePreset, ...] = ()
 
     @classmethod
     def from_state(
@@ -57,11 +64,19 @@ class WorkspaceSnapshot:
         cards: dict[str, "Card"],
         layout: Layout,
         annotations: tuple[TextAnnotation, ...] | list[TextAnnotation] = (),
+        sheet_ids: tuple[str, ...] = ("a4-1",),
+        presets: tuple[SizePreset, ...] = (),
     ) -> "WorkspaceSnapshot":
-        ordered = tuple(
-            (side, cards[side].snapshot()) for side in ("front", "back") if side in cards
+        keys = [side for side in ("front", "back") if side in cards]
+        keys.extend(side for side in cards if side not in ("front", "back"))
+        ordered = tuple((side, cards[side].snapshot()) for side in keys)
+        return cls(
+            cards=ordered,
+            layout=layout,
+            annotations=tuple(annotations),
+            sheet_ids=tuple(sheet_ids),
+            presets=tuple(presets),
         )
-        return cls(cards=ordered, layout=layout, annotations=tuple(annotations))
 
     def card_map(self) -> dict[str, CardSnapshot]:
         return dict(self.cards)

@@ -107,6 +107,8 @@ class Layout:
     offset_x_mm: float = 0
     offset_y_mm: float = 0
     crop_marks: bool = False
+    multi_page: bool = False
+    columns: int = 2
 
 
 @dataclass(frozen=True)
@@ -212,13 +214,40 @@ def arrange(sizes: dict[str, tuple[float, float]], layout: Layout) -> list[Place
     values = [layout.gap_mm, layout.margin_mm, layout.offset_x_mm, layout.offset_y_mm]
     if any(not isfinite(v) for v in values) or layout.gap_mm < 0 or layout.margin_mm < 0:
         raise ValueError("Промежуток и отступ должны быть неотрицательными.")
-    ordered = [(side, sizes[side]) for side in ("front", "back") if side in sizes]
-    if not ordered or len(ordered) != len(sizes):
-        raise ValueError("Неизвестная сторона документа.")
+    keys = [side for side in ("front", "back") if side in sizes]
+    keys.extend(side for side in sizes if side not in ("front", "back"))
+    if any(not isinstance(side, str) or not side or len(side) > 128 for side in keys):
+        raise ValueError("Некорректный идентификатор карточки.")
+    ordered = [(side, sizes[side]) for side in keys]
     if any(not isfinite(v) or v <= 0 for _, size in ordered for v in size):
         raise ValueError("Размеры карточек должны быть положительными.")
-    vertical = layout.template == "vertical"
-    if layout.template not in ("vertical", "horizontal"):
+    if type(layout.columns) is not int or not 1 <= layout.columns <= 20:
+        raise ValueError("Количество столбцов должно быть от 1 до 20.")
+    if type(layout.multi_page) is not bool:
+        raise ValueError("Некорректный многостраничный режим.")
+    if layout.template == "grid":
+        columns = min(layout.columns, len(ordered))
+        rows = ceil(len(ordered) / columns)
+        cell_w = max(w for _, (w, h) in ordered)
+        cell_h = max(h for _, (w, h) in ordered)
+        group_w = columns * cell_w + (columns - 1) * layout.gap_mm
+        group_h = rows * cell_h + (rows - 1) * layout.gap_mm
+        left = (A4_WIDTH_MM - group_w) / 2 + layout.offset_x_mm
+        top = (A4_HEIGHT_MM - group_h) / 2 + layout.offset_y_mm
+        result = [
+            Placement(
+                side,
+                left + (i % columns) * (cell_w + layout.gap_mm) + (cell_w - w) / 2,
+                top + (i // columns) * (cell_h + layout.gap_mm) + (cell_h - h) / 2,
+                w,
+                h,
+            )
+            for i, (side, (w, h)) in enumerate(ordered)
+        ]
+        validate_placements(result, layout.margin_mm)
+        return result
+    vertical = layout.template in ("vertical", "list")
+    if layout.template not in ("vertical", "horizontal", "list"):
         raise ValueError("Неизвестный шаблон компоновки.")
     group_w = max(w for _, (w, h) in ordered) if vertical else sum(w for _, (w, h) in ordered)
     group_h = sum(h for _, (w, h) in ordered) if vertical else max(h for _, (w, h) in ordered)
@@ -248,6 +277,89 @@ def arrange(sizes: dict[str, tuple[float, float]], layout: Layout) -> list[Place
     return result
 
 
+MAX_SLOTS = 128
+MAX_SHEETS = 64
+
+
+def validate_placements(placements: list[Placement], margin_mm: float) -> None:
+    for p in placements:
+        if (
+            p.x_mm < margin_mm - 1e-7
+            or p.y_mm < margin_mm - 1e-7
+            or p.x_mm + p.width_mm > A4_WIDTH_MM - margin_mm + 1e-7
+            or p.y_mm + p.height_mm > A4_HEIGHT_MM - margin_mm + 1e-7
+        ):
+            raise ValueError(
+                "Карточки выходят за поля A4. Измените размер, столбцы, промежуток или поля."
+            )
+
+
+def arrange_pages(
+    sizes: dict[str, tuple[float, float]], layout: Layout
+) -> tuple[list[Placement], ...]:
+    """Greedy ordered page flow; never resize or rotate items to make them fit.
+
+    Each page uses exactly arrange's geometry, including incomplete grid rows.
+    Sheet IDs and annotations belong to the workspace, not this pure paginator.
+    """
+    if len(sizes) > MAX_SLOTS:
+        raise ValueError(f"Допускается не более {MAX_SLOTS} карточек.")
+    if not sizes:
+        return ([],)
+    if not layout.multi_page:
+        return (arrange(sizes, layout),)
+    ordered = [key for key in ("front", "back") if key in sizes]
+    ordered.extend(key for key in sizes if key not in ("front", "back"))
+    pages, current = [], {}
+    for key in ordered:
+        candidate = {**current, key: sizes[key]}
+        try:
+            arrange(candidate, layout)
+        except ValueError:
+            if not current:
+                raise
+            # An oversized item must fail instead of creating an empty page or looping.
+            arrange({key: sizes[key]}, layout)
+            pages.append(arrange(current, layout))
+            current = {key: sizes[key]}
+        else:
+            current = candidate
+    if current:
+        pages.append(arrange(current, layout))
+    if len(pages) > MAX_SHEETS:
+        raise ValueError(f"Допускается не более {MAX_SHEETS} листов A4.")
+    return tuple(pages)
+
+
+@dataclass(frozen=True)
+class SizePreset:
+    id: str
+    label: str
+    width_mm: float
+    height_mm: float
+    orientation: str
+
+    def __post_init__(self):
+        if any(
+            not isinstance(v, str) or not v.strip() or len(v) > 128 for v in (self.id, self.label)
+        ):
+            raise ValueError("Название размера должно содержать от 1 до 128 символов.")
+        if any(
+            type(v) not in (int, float) or not isfinite(v) or not 1 <= v <= 400
+            for v in (self.width_mm, self.height_mm)
+        ):
+            raise ValueError("Размеры должны быть от 1 до 400 мм.")
+        if self.orientation not in ("portrait", "landscape"):
+            raise ValueError("Укажите книжную или альбомную ориентацию.")
+        if (self.orientation == "portrait" and self.width_mm > self.height_mm) or (
+            self.orientation == "landscape" and self.width_mm < self.height_mm
+        ):
+            raise ValueError("Ориентация не соответствует указанным ширине и высоте.")
+
+    def card_size(self) -> CardSize:
+        return CardSize("custom", self.width_mm, self.height_mm)
+
+
 @dataclass(frozen=True)
 class TextAnnotation:
     """Immutable A4 text block or watermark anchored on its first-line baseline in mm."""
@@ -263,6 +375,7 @@ class TextAnnotation:
     opacity: float = 1.0
     align: str = "left"
     is_watermark: bool = False
+    sheet_id: str = "a4-1"
 
     def __post_init__(self):
         if not isinstance(self.id, str) or not self.id.strip():

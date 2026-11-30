@@ -6,8 +6,8 @@ Entry points: [README](../README.md), [agent instructions](../AGENTS.md),
 
 ## Purpose and stack
 
-Arrange the front and back of a card from photos or PDF pages on one white A4
-sheet with explicit physical dimensions. This is a desktop application with no
+Arrange card copies from photos or PDF pages on white A4 sheets with explicit
+physical dimensions; the original front/back single-sheet layout remains the default. This is a desktop application with no
 server or database. Current session edits live in memory; Mode 1 parameters can be saved as `.cardprint` projects.
 
 Python 3.12+, PySide6, PyMuPDF, OpenCV (`opencv-python-headless`), NumPy, Pillow,
@@ -24,7 +24,7 @@ entry point calls `cardprint.app:main`. The project uses a `src/` layout and Hat
 | [imaging.py](../src/cardprint/imaging.py) | Source, import, EXIF, batched PDF discovery via `pdf_worker`, pixel loading, contour detection, rotation, perspective correction, and white rounded corners. No Qt or top-level PyMuPDF dependency. |
 | [geometry.py](../src/cardprint/geometry.py) | ViewTransform, Quad, corner validation, CardSize, Layout, Placement, arrange, position_group, safe millimetre crop-mark segments, and `TextAnnotation`/`TextLayout` models. Independent of the UI. |
 | [fonts.py](../src/cardprint/fonts.py) | Packaged Cyrillic TrueType resolver (`assets/fonts/`), cmap glyph validation, thread-safe ReportLab TTF registration, Pillow font loader, and shared `TextLayout` engine. No Qt or PyMuPDF dependency. |
-| [project.py](../src/cardprint/project.py) | Versioned, bounded Mode 1 JSON validation, stable source/page/slot identities, relative paths, parameter-only save, source fingerprint/relink/authentication checks and temporary session construction. No Qt or PyMuPDF dependency. |
+| [project.py](../src/cardprint/project.py) | Bounded Mode 1 JSON v2 validation and explicit v1 migration, stable source/page/slot/sheet identities, relative paths, presets and page-local annotations, parameter-only save, source fingerprint/relink/authentication checks and temporary session construction. No Qt or PyMuPDF dependency. |
 | [model.py](../src/cardprint/model.py) | Pure-Python domain models (`Card`, `SIDE_NAMES`), memory-bounded parametric `UndoStack` (`CardSnapshot`, `WorkspaceSnapshot`), and `WorkspaceCheckpoints` (`ExportRecord`). No Qt dependency. |
 | [export.py](../src/cardprint/export.py) | Sheet, ExportSnapshot, OriginalGuard, SourceFingerprint, atomic_write_file, render_sheet, PDF/PNG output (cards, crop marks, vector/raster `TextAnnotation`), and staged PDF/PNG validation. No Qt dependency. |
 | [ui/theme.py](../src/cardprint/ui/theme.py) | `ThemePalette` (`light` / `dark`), `QPalette` + QSS stylesheet generation (`variant` button hierarchy, semantic `status` labels, card-style panels), and `QSettings` persistence. |
@@ -258,12 +258,16 @@ auto-closes via `finish_workspace_export_close` while the other remains dirty). 
 pan, mode switches, and focus do not affect checkpoints, and undoing back to a matching
 checkpoint clears the dirty indicator.
 
-## Mode 1 project persistence (T-16)
+## Mode 1 project persistence (T-16, extended by T-15)
 
-`project.py` stores UTF-8 JSON (`format: "cardprint"`, `version: 1`) with stable
-source/page IDs, `sheet_id: "a4-1"`, fixed `front`/`back` slot IDs, source paths and
-SHA-256/size fingerprints, card parameters, `Layout`, and `TextAnnotation` records.
+`project.py` stores UTF-8 JSON (`format: "cardprint"`, `version: 2`) with stable
+source/page IDs, ordered `sheet_ids`, arbitrary slot IDs (retaining `front`/`back`), source paths and
+SHA-256/size fingerprints, card parameters, `Layout`, `SizePreset` and page-local `TextAnnotation` records.
 Source IDs and page IDs survive relink and Save As; new sources/pages receive UUIDs.
+`migrate_v1` validates legacy keys before adding `sheet_ids: ["a4-1"]`, empty
+presets, `multi_page: false`, `columns: 2`, and annotation `sheet_id: "a4-1"`.
+It preserves legacy source/page IDs, physical sizes and placement coordinates;
+subsequent saves use v2. Unknown newer versions remain rejected.
 Paths are relative to the project directory, with absolute fallback for different
 Windows drives. Source pixels, thumbnails, processed images, credentials and Undo
 history never enter JSON. Paths and annotation text may contain personal data.
@@ -273,9 +277,12 @@ nonfinite or incorrectly typed numbers, invalid quads, unsupported modes, physic
 layout/text overflow, and parameters outside existing control ranges. Physical
 size/radius/layout controls use 0.01 mm precision. Limits: 2 MiB JSON, 128 source
 files, 512 referenced pages, 256 annotations, 8192 characters per annotation, and
-4096 characters per path; existing 80 MP source/result limits also apply. The first
-schema supports only valid printable layouts, two slots and one A4 sheet. Future
-multi-page support must introduce an explicit migration rather than reinterpret v1.
+4096 characters per path; existing 80 MP source/result limits also apply. V2 allows
+128 slots, 64 sheet IDs and 64 user-labelled size presets. Assigned unique original
+buffers are limited to 512 MiB on load and assignment; repeated slots share their
+original and identical concurrent rendering jobs share derived PIL images. Schema
+validation requires enough sheet IDs for the calculated flow and checks annotation
+references, preset dimensions/orientation and printable geometry.
 
 `load_project` reads and validates into a temporary `LoadedProject`, checks every
 fingerprint, loads only referenced thumbnails and assigned full-resolution pages,
@@ -310,6 +317,52 @@ only after successful writes; subsequent edits/imports remain dirty. Once a proj
 is active, PDF/PNG export cannot acknowledge unsaved project changes. Close and
 replacement offer project saving, cancellation, or explicit discard. PDF Editor
 state and its independent dirty state remain outside `.cardprint`.
+
+## Multi-card and multi-sheet layout (T-15)
+
+`Layout` adds `multi_page` (default false) and `columns` (default 2), plus `grid`
+and `list` templates. `arrange` accepts ordered arbitrary slot IDs, preserving the
+legacy front-before-back ordering and exact single-sheet geometry. Grid cells use
+the largest card dimensions on that sheet, with original-size cards centred in
+cells. `arrange_pages` greedily partitions the ordered slots using `arrange` itself:
+no independent preview geometry, rescaling, automatic rotation or clipping. Every
+page is centred with the shared gap/margins/offsets; oversized individual cards fail.
+This is deterministic ordered placement, not an optimal bin-packing algorithm.
+
+`WorkspaceSnapshot` includes ordered `sheet_ids` and `presets`; card dictionary keys
+are stable slot IDs. The GUI adds necessary sheet IDs before recording the same
+history transaction as the triggering card/layout change. Extra empty sheets remain
+until explicitly removed. Deleting a sheet removes its current cards and annotations
+in one Undo step; remaining cards reflow over surviving sheet IDs. `TextAnnotation`
+includes `sheet_id`; text stays on its sheet independently of card flow. Page
+navigation is view state and does not dirty the project. The original front/back
+widgets coexist with a general card selector, Add Card and repeat-copy controls.
+User presets record explicit labels, width, height and orientation; no unverified
+passport/SNILS/licence standards are introduced. They are persisted per project.
+
+`MainWindow.sheets` contains all validated sheets while `sheet` remains the selected
+preview sheet for compatibility. Only that sheet is rasterized for preview, with
+layout-generation checks rejecting stale page switches. A render-job key combines
+original buffer identity, edit parameters and restore epoch; identical concurrent
+copy processing shares results, while each callback retains card/revision freshness
+checks. Restoring history invalidates the epoch and may reuse matching source displays.
+
+`snapshot_sheets` freezes all pages before save dialogs and copies shared image
+buffers only once. `export_sheets` draws each page through the same ReportLab page
+writer as legacy `export_sheet`; staged PDF validation checks every page's A4 size
+and count in the PDF process. PNG naming is unnumbered for one page and
+`stem_001.png`, `stem_002.png`, etc. for a set. `check_destinations` checks the complete
+set for original/project protection, duplicate paths/symlinks/hardlinks and existing
+files; the GUI confirms all replacements together. Only those specific paths receive
+replacement authorization, so newly appearing collisions still fail.
+
+All PNGs are rendered/staged/validated before any destination is published. Publication
+then uses the shared per-file `atomic_write_file` policy, rechecking sources and guards.
+A `PartialExportError` contains the exact completed paths and failed destination;
+already published files are retained, including replacements of old outputs. Failure
+never acknowledges the captured export checkpoint. This is per-file atomicity where
+supported, not a filesystem-wide transaction; the existing exclusive-copy fallback
+and process-crash staging limitations still apply.
 
 ## Extension points
 

@@ -114,3 +114,57 @@ def test_group_position_clamps_to_arrange_and_snaps_in_control_precision(templat
     assert position_group(sizes, initial, 0.81, -0.81).offset_x_mm == 0.81
     with pytest.raises(ValueError):
         position_group(sizes, initial, math.nan, 0)
+
+
+def test_grid_pagination_preserves_order_dimensions_and_page_local_geometry():
+    from cardprint.geometry import arrange_pages, validate_placements
+
+    sizes = {f"slot-{i}": (45, 70) for i in range(10)}
+    layout = Layout("grid", gap_mm=5, margin_mm=10, multi_page=True, columns=3)
+    pages = arrange_pages(sizes, layout)
+    assert [len(p) for p in pages] == [9, 1]
+    assert [p.side for page in pages for p in page] == list(sizes)
+    for page in pages:
+        validate_placements(page, 10)
+        assert page == arrange({p.side: sizes[p.side] for p in page}, layout)
+        assert all((p.width_mm, p.height_mm) == sizes[p.side] for p in page)
+        for i, a in enumerate(page):
+            for b in page[i + 1 :]:
+                assert (
+                    a.x_mm + a.width_mm <= b.x_mm
+                    or b.x_mm + b.width_mm <= a.x_mm
+                    or a.y_mm + a.height_mm <= b.y_mm
+                    or b.y_mm + b.height_mm <= a.y_mm
+                )
+
+
+def test_list_pagination_and_legacy_two_side_geometry():
+    from cardprint.geometry import arrange_pages
+
+    sizes = {"back": (85.6, 53.98), "front": (85.6, 53.98)}
+    assert arrange_pages(sizes, Layout()) == (arrange(sizes, Layout()),)
+    items = {f"slot-{i}": (60, 90) for i in range(5)}
+    pages = arrange_pages(items, Layout("list", gap_mm=5, multi_page=True))
+    assert [len(p) for p in pages] == [2, 2, 1]
+    assert [p.side for page in pages for p in page] == list(items)
+    with pytest.raises(ValueError):
+        arrange_pages(items, Layout("list", gap_mm=5))
+    with pytest.raises(ValueError):
+        arrange_pages({"oversized": (191, 90)}, Layout("list", multi_page=True))
+    with pytest.raises(ValueError):
+        arrange_pages({"oversized": (30, 300)}, Layout("grid", multi_page=True))
+    with pytest.raises(ValueError):
+        arrange_pages({f"slot-{i}": (1, 1) for i in range(129)}, Layout("grid", multi_page=True))
+
+
+def test_user_presets_require_explicit_dimensions_and_orientation():
+    from cardprint.geometry import SizePreset
+
+    preset = SizePreset("portrait-35", "Мой размер", 35, 45, "portrait")
+    assert preset.card_size().resolve((100, 70)) == (35, 45)
+    with pytest.raises(ValueError):
+        SizePreset("bad", "Не подходит", 45, 35, "portrait")
+    with pytest.raises(ValueError):
+        SizePreset("bad", "", 35, 45, "portrait")
+    with pytest.raises(ValueError):
+        SizePreset("bad", "Размер", float("nan"), 45, "portrait")

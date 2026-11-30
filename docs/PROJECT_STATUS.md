@@ -42,6 +42,46 @@ kept invalid-selection errors visible during layout changes; made PDF page numbe
 visible beneath thumbnails; rejected corner ordering that would mirror the document;
 and added export support for filesystems without hard links.
 
+### `T-15` (2026-11-30) — Size presets and multi-card/multi-sheet A4
+
+- Extended Mode 1 with arbitrary stable card slots alongside the original
+  front/back controls, a card selector, additional-card assignment and repeated
+  copies. Copies share read-only originals; editing one does not modify others.
+- Added user-labelled explicit size/orientation presets stored in projects, keeping
+  ID-1/aspect/custom modes. No new named passport/SNILS/licence dimensions were
+  introduced. Preset creation/application and physical orientation changes are undoable.
+- Added shared grid/list pagination with an explicit multi-page switch, column
+  count, strict margins and no automatic scaling/rotation. The default two-side
+  geometry is preserved. Sheet navigation is view state; explicit add/delete and
+  automatic sheet creation participate in the same parametric history. Removing
+  a sheet removes its current cards and annotations, with Undo/Redo restoring IDs.
+- Annotations are local to stable sheet IDs and remain on those sheets when cards
+  reflow. Extra empty sheets remain until explicitly deleted. All sheets export,
+  while only the selected sheet is rasterized for the interactive preview.
+- Added project schema v2 with an explicit validated v1 migration, ordered sheet
+  IDs, arbitrary slots, page-local text and size presets. Old projects preserve
+  geometry/source/page IDs and are saved as v2. Limits: 128 cards, 64 sheets,
+  64 presets and 512 MiB of unique assigned original pixels, in addition to
+  existing per-image and JSON limits. Repeated project slots share original arrays;
+  concurrent identical render jobs share derived images with per-card freshness
+  checks and a separate epoch when restoring history.
+- Added multi-page PDF output through the existing vector/raster page writer and
+  PDF-process validation of every A4 page. Multi-PNG exports enumerate every numbered
+  destination, guard sources/projects and aliases, confirm replacements together,
+  and stage/validate the entire set before per-file publication. Partial failure
+  reports the exact written paths and keeps published/replaced files. Later filename
+  collisions are not implicitly authorized; failure never advances export checkpoints.
+- Added artificial geometry, preset, migration, shared-buffer, page-local annotation,
+  PDF physical-size, PNG set staging/collision/partial-failure and GUI Undo/export
+  snapshot regressions. Updated the Russian guide and architecture/data-flow notes.
+- Remaining scope: greedy ordered pagination is not optimal packing; offsets/layout
+  are shared by all pages; there is no per-card free placement or preset library
+  outside the saved project. Export still requires at least one assigned card.
+  No native display, Windows/macOS, printer or peak-RSS verification was performed.
+- Verification: full suite **199 passed**; Ruff lint and formatting passed.
+  Exact checks and the pre-existing finalization warning are recorded below.
+- Next task in backlog order: `T-17`; it has not been started.
+
 ### `T-16` (2026-11-30) — Versioned `.cardprint` projects
 
 - Added `project.py`: strict, bounded v1 JSON with stable source/page IDs, fixed
@@ -480,6 +520,24 @@ reported against commit `051d9b5` before proceeding to `T-02`:
 
 ## Recorded implementation verification
 
+T-15 verification on **2026-11-30** (Linux, Python **3.14.2**, Qt `offscreen`):
+
+| Check actually run | Result |
+| --- | --- |
+| `uv run pytest -q tests/test_geometry.py tests/test_model.py tests/test_project.py tests/test_export.py` | **86 passed** (initial compatibility check). |
+| `uv run pytest -q tests/test_geometry.py tests/test_export.py tests/test_project.py` | **86 passed** (expanded multi-page/schema/export regressions). |
+| `uv run pytest -q tests/test_ui.py` | Initially **66 passed, 1 failed**: redundant derived buffers after Undo of page removal; corrected before the final gate. |
+| `uv run pytest -q tests/test_ui.py -k 'multi_card_grid or user_size_presets or empty_sheet or multi_png'` | **4 passed**, 63 deselected after the fix, including pending-text page-switch consistency. |
+| `uv run pytest -q` | **199 passed**, **1 warning** in the summary (`71.64s`), plus a shutdown finalization warning. |
+| `uv run ruff check src tests scripts` | All checks passed. |
+| `uv run ruff format --check src tests scripts` | **29 files** already formatted. |
+
+The warning emissions again concern the previously recorded `BytesIO` finalization
+`BufferError: Existing exports of data: object cannot be re-sized`; no suppression
+was added. Relative documentation links and `git diff --check` passed. The standalone
+GUI smoke script, native display/Windows/macOS, printer calibration and peak-RSS
+benchmarks were not run for T-15.
+
 T-16 verification on **2026-11-30** (Linux, Python **3.14.2**, Qt `offscreen`):
 
 | Check actually run | Result |
@@ -754,11 +812,11 @@ These describe the first version's boundaries, **not an approved implementation 
   the true aspect ratio is not automatically recovered from a perspective photo.
 - Parametric Undo/Redo is implemented for CardPrint Mode (50 steps / 256 MiB
   history-only budget); Mode 1 session save/restore is implemented in `.cardprint`.
-  PDF Editor project persistence, multi-document batch processing and direct
-  printing remain unimplemented. Reset to original and opening exports are available.
+  PDF Editor project persistence and direct printing remain unimplemented.
+  Multiple card/source placement and multi-page output are implemented by T-15. Reset to original and opening exports are available.
 - No specialized ICC/CMYK color management. The working representation is RGB.
-- Geometry supports `front`/`back` on one A4 sheet. Single-side export is allowed,
-  and the number of assigned sides is shown explicitly.
+- Geometry supports front/back plus additional stable slots on one or more A4
+  sheets. Single-card export remains available; page/card counts are shown explicitly.
 - All PDF thumbnails and active cards remain in memory. There is no streaming
   processing of huge PDFs, cancellation of running tasks, or measured peak-memory profile.
 - On filesystems without hard links, the export fallback protects existing files

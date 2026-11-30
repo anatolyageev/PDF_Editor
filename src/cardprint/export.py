@@ -461,12 +461,8 @@ def render_sheet(sheet: Sheet, dpi: float = 120) -> Image.Image:
     return result
 
 
-def _write_pdf(sheet: Sheet, path: Path):
+def _draw_pdf_page(sheet: Sheet, pdf) -> None:
     layouts = _prepare_text_layouts(sheet)
-    pdf = canvas.Canvas(
-        str(path), pagesize=(A4_WIDTH_MM * MM_TO_PT, A4_HEIGHT_MM * MM_TO_PT), pageCompression=1
-    )
-    pdf.setTitle("Копии документов — A4")
     pdf.setFillColorRGB(1, 1, 1)
     pdf.rect(0, 0, A4_WIDTH_MM * MM_TO_PT, A4_HEIGHT_MM * MM_TO_PT, fill=1, stroke=0)
     if sheet.crop_marks:
@@ -508,14 +504,31 @@ def _write_pdf(sheet: Sheet, path: Path):
                 )
         pdf.restoreState()
     pdf.showPage()
+
+
+def _write_pdf_pages(sheets: tuple[Sheet, ...], path: Path) -> None:
+    pdf = canvas.Canvas(
+        str(path), pagesize=(A4_WIDTH_MM * MM_TO_PT, A4_HEIGHT_MM * MM_TO_PT), pageCompression=1
+    )
+    pdf.setTitle("Копии документов — A4")
+    for sheet in sheets:
+        _draw_pdf_page(sheet, pdf)
     pdf.save()
 
 
-def _validate_staged_pdf(staging: Path, pdf_worker: PdfWorkerClient | None) -> None:
-    info = (pdf_worker or get_default_pdf_worker()).validate_pdf(staging, expected_pages=1)
-    w_pt, h_pt = info.page_sizes_pt[0]
-    if abs(w_pt - A4_WIDTH_MM * MM_TO_PT) > 0.5 or abs(h_pt - A4_HEIGHT_MM * MM_TO_PT) > 0.5:
-        raise ValueError("Сохраняемый PDF не прошёл проверку формата A4.")
+def _write_pdf(sheet: Sheet, path: Path):
+    _write_pdf_pages((sheet,), path)
+
+
+def _validate_staged_pdf(
+    staging: Path, pdf_worker: PdfWorkerClient | None, expected_pages=1
+) -> None:
+    info = (pdf_worker or get_default_pdf_worker()).validate_pdf(
+        staging, expected_pages=expected_pages
+    )
+    for w_pt, h_pt in info.page_sizes_pt:
+        if abs(w_pt - A4_WIDTH_MM * MM_TO_PT) > 0.5 or abs(h_pt - A4_HEIGHT_MM * MM_TO_PT) > 0.5:
+            raise ValueError("Сохраняемый PDF не прошёл проверку формата A4.")
 
 
 def _validate_staged_png(staging: Path) -> None:
@@ -547,7 +560,7 @@ def export_sheet(
     if kind not in ("pdf", "png"):
         raise ValueError("Неизвестный формат экспорта.")
     guard = original_guard if original_guard is not None else get_default_original_guard()
-    fingerprints = tuple(source_fingerprints)
+    fingerprints = tuple(dict.fromkeys(source_fingerprints))
     for fp in fingerprints:
         guard.validate_source(fp.path, expected=fp)
 
@@ -572,3 +585,146 @@ def export_sheet(
         validator_fn=validate,
         original_guard=guard,
     )
+
+
+def export_destinations(target: str | Path, kind: str, page_count: int) -> tuple[Path, ...]:
+    target = Path(target).absolute()
+    if kind not in ("png", "pdf") or not 1 <= page_count <= 64:
+        raise ValueError("Некорректный формат или количество листов экспорта.")
+    if kind == "pdf" or page_count == 1:
+        return (target,)
+    return tuple(
+        target.with_name(f"{target.stem}_{index:03d}.png") for index in range(1, page_count + 1)
+    )
+
+
+def check_destinations(destinations, guard: OriginalGuard, overwrite_paths=()) -> None:
+    allowed = {Path(path).absolute() for path in overwrite_paths}
+    seen = set()
+    file_ids = set()
+    for target in destinations:
+        target = Path(target).absolute()
+        guard.assert_not_protected(target)
+        key = os.path.normcase(str(target.resolve()))
+        if key in seen:
+            raise ValueError("Имена выходных файлов ссылаются на один и тот же файл.")
+        seen.add(key)
+        if target.exists():
+            stat = target.stat()
+            identity = (stat.st_dev, stat.st_ino)
+            if stat.st_ino and identity in file_ids:
+                raise ValueError("Выходные файлы связаны жёсткими ссылками. Выберите другие имена.")
+            file_ids.add(identity)
+            if target not in allowed:
+                raise FileExistsError(
+                    f"Файл «{target.name}» уже существует. Подтвердите замену всего набора."
+                )
+
+
+class PartialExportError(OSError):
+    """Publication is per file: already published destinations are never rolled back."""
+
+    def __init__(self, written_paths, failed_path, cause):
+        self.written_paths = tuple(written_paths)
+        self.failed_path = Path(failed_path)
+        written = "\n".join(str(p) for p in self.written_paths) or "Ни одного файла."
+        super().__init__(
+            f"Не удалось сохранить «{self.failed_path}»: {cause}\n"
+            f"Уже записаны файлы:\n{written}\n"
+            "Сохранённые файлы оставлены на месте; весь набор не завершён."
+        )
+
+
+def snapshot_sheets(sheets: tuple[Sheet, ...]) -> tuple[Sheet, ...]:
+    """Freeze all pages, copying shared card buffers once (including repeated grids)."""
+    images = {}
+    result = []
+    for sheet in sheets:
+        copied = {}
+        for key, image in sheet.images.items():
+            if id(image) not in images:
+                images[id(image)] = image.copy()
+            copied[key] = images[id(image)]
+        result.append(
+            Sheet(copied, list(sheet.placements), sheet.crop_marks, tuple(sheet.annotations))
+        )
+    return tuple(result)
+
+
+def export_sheets(
+    sheets: tuple[Sheet, ...],
+    target: str | Path,
+    kind: str,
+    *,
+    overwrite_paths=(),
+    pdf_worker=None,
+    original_guard=None,
+    source_fingerprints=(),
+) -> tuple[Path, ...]:
+    """Preflight the complete destination set, stage/validate all, then publish each.
+
+    The PNG set is NOT filesystem-wide atomic. On a partial publication failure,
+    report the exact completed files and retain them (including replaced files).
+    A new collision appearing after approval is never implicitly authorized.
+    """
+    sheets = tuple(sheets)
+    destinations = export_destinations(target, kind, len(sheets))
+    guard = original_guard if original_guard is not None else get_default_original_guard()
+    allowed = frozenset(Path(p).absolute() for p in overwrite_paths)
+    fingerprints = tuple(dict.fromkeys(source_fingerprints))
+
+    def validate_sources():
+        for fp in fingerprints:
+            guard.validate_source(fp.path, expected=fp)
+
+    check_destinations(destinations, guard, allowed)
+    validate_sources()
+    if kind == "pdf":
+
+        def validate(staging):
+            _validate_staged_pdf(staging, pdf_worker, len(sheets))
+            validate_sources()
+
+        atomic_write_file(
+            destinations[0],
+            lambda p: _write_pdf_pages(sheets, p),
+            overwrite=destinations[0] in allowed,
+            validator_fn=validate,
+            original_guard=guard,
+        )
+        return destinations
+    staging_paths = []
+    try:
+        for sheet, destination in zip(sheets, destinations, strict=True):
+            fd, name = tempfile.mkstemp(
+                prefix=".cardprint-set-", suffix=".tmp", dir=destination.parent
+            )
+            os.close(fd)
+            staging = Path(name)
+            staging_paths.append(staging)
+            render_sheet(sheet, dpi=300).save(staging, format="PNG", dpi=(300, 300))
+            _validate_staged_png(staging)
+        validate_sources()
+        check_destinations(destinations, guard, allowed)
+        written = []
+        for staging, destination in zip(staging_paths, destinations, strict=True):
+            try:
+
+                def validate_copy(path):
+                    _validate_staged_png(path)
+                    validate_sources()
+
+                atomic_write_file(
+                    destination,
+                    lambda p: shutil.copyfile(staging, p),
+                    overwrite=destination in allowed,
+                    validator_fn=validate_copy,
+                    original_guard=guard,
+                )
+            except Exception as exc:
+                raise PartialExportError(written, destination, exc) from exc
+            written.append(destination)
+        return tuple(written)
+    finally:
+        for staging in staging_paths:
+            staging.unlink(missing_ok=True)

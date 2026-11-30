@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListView,
@@ -54,6 +55,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSpinBox,
     QSplitter,
     QStackedWidget,
     QTabWidget,
@@ -67,11 +69,15 @@ from ..export import (
     OriginalGuard,
     OriginalOverwriteError,
     Sheet,
+    check_destinations,
+    export_destinations,
     export_sheet,
+    export_sheets,
     fingerprint_file,
     render_sheet,
     render_text_annotation_rgba,
     snapshot_sheet,
+    snapshot_sheets,
 )
 from ..fonts import (
     FONT_FAMILIES,
@@ -86,11 +92,15 @@ from ..geometry import (
     ANGLE_MIN_DEG,
     FONT_SIZE_MAX_PT,
     FONT_SIZE_MIN_PT,
+    MAX_SHEETS,
+    MAX_SLOTS,
     CardSize,
     Layout,
+    SizePreset,
     TextAnnotation,
-    arrange,
+    arrange_pages,
     crop_marks,
+    quad_size,
     validate_quad,
     validate_text_bounds,
 )
@@ -105,7 +115,7 @@ from ..imaging import (
     rotated,
     round_corners,
 )
-from ..model import SIDE_NAMES, Card, UndoStack, WorkspaceCheckpoints, WorkspaceSnapshot
+from ..model import SIDE_NAMES, Card, UndoStack, WorkspaceCheckpoints, WorkspaceSnapshot, side_name
 from ..pdf_worker import (
     DEFAULT_THUMBNAIL_BATCH_SIZE,
     PDF_DPI,
@@ -268,7 +278,7 @@ class SideSlotCard(QFrame):
         self.side = side
         self._can_accept_source_id = can_accept_source_id
         self.setObjectName(f"side_slot_{side}")
-        self.setAccessibleName(f"Слот стороны: {SIDE_NAMES[side]}")
+        self.setAccessibleName(f"Слот стороны: {side_name(side)}")
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAcceptDrops(True)
@@ -291,7 +301,7 @@ class SideSlotCard(QFrame):
         info.setSpacing(3)
         top_row = QHBoxLayout()
         top_row.setSpacing(6)
-        self.title_label = QLabel(SIDE_NAMES[side])
+        self.title_label = QLabel(side_name(side))
         set_widget_property(self.title_label, "role", "sectionTitle")
         top_row.addWidget(self.title_label)
         self.status_pill = QLabel("Не назначена")
@@ -309,8 +319,8 @@ class SideSlotCard(QFrame):
 
         self.clear_button = QPushButton("×")
         set_widget_property(self.clear_button, "variant", "slotClear")
-        self.clear_button.setAccessibleName(f"Убрать сторону: {SIDE_NAMES[side]}")
-        self.clear_button.setToolTip(f"Очистить {SIDE_NAMES[side].lower()}")
+        self.clear_button.setAccessibleName(f"Убрать сторону: {side_name(side)}")
+        self.clear_button.setToolTip(f"Очистить {side_name(side).lower()}")
         self.clear_button.clicked.connect(lambda: self.clearRequested.emit(self.side))
         root.addWidget(self.clear_button, 0, Qt.AlignmentFlag.AlignTop)
 
@@ -337,7 +347,7 @@ class SideSlotCard(QFrame):
             self.preview_label.setPixmap(QPixmap())
             self.preview_label.setText("Перетащите\nфайл")
         self.clear_button.setEnabled(can_clear)
-        self.setToolTip(tooltip or f"Выбрать для редактирования: {SIDE_NAMES[self.side]}")
+        self.setToolTip(tooltip or f"Выбрать для редактирования: {side_name(self.side)}")
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -416,10 +426,10 @@ class InspectorDialog(QDialog):
         self.stale = False
         self._on_close = on_close
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.setWindowTitle(f"Проверка краёв · {SIDE_NAMES[side]} · правка #{revision}")
+        self.setWindowTitle(f"Проверка краёв · {side_name(side)} · правка #{revision}")
         self.resize(1000, 720)
         layout = QVBoxLayout(self)
-        self.status_label = QLabel(f"Актуальный снимок · {SIDE_NAMES[side]} (правка #{revision}).")
+        self.status_label = QLabel(f"Актуальный снимок · {side_name(side)} (правка #{revision}).")
         self.status_label.setWordWrap(True)
         set_widget_property(self.status_label, "status", "ok")
         layout.addWidget(self.status_label)
@@ -458,7 +468,7 @@ class InspectorDialog(QDialog):
             return
         self.stale = True
         self.setWindowTitle(
-            f"Проверка краёв · {SIDE_NAMES[self.side]} · устарел (правка #{self.revision})"
+            f"Проверка краёв · {side_name(self.side)} · устарел (правка #{self.revision})"
         )
         self.status_label.setText(f"⚠ {reason}")
         set_widget_property(self.status_label, "status", "warning")
@@ -628,12 +638,18 @@ class MainWindow(QMainWindow):
         self.cards: dict[str, Card] = {}
         self.active_side = "front"
         self.sheet = None
+        self.sheets: tuple[Sheet, ...] = ()
+        self.sheet_ids = ["a4-1"]
+        self.active_sheet_id = "a4-1"
+        self.presets: list[SizePreset] = []
         self.layout_generation = 0
         self.import_generation = 0
         self._reload_generation: dict[Path, int] = {}
         self._save_generation = 0
         self.session_id = 1
         self._card_revision_seq = 0
+        self._card_render_jobs = {}
+        self._render_epoch = 0
         self._drag_session_token = secrets.token_hex(8)
         self._source_id_seq = 0
         self._source_registry: dict[str, Source] = {}
@@ -877,6 +893,7 @@ class MainWindow(QMainWindow):
                 tooltip="Назначить выбранную миниатюру обратной стороной",
             )
         )
+        left_layout.addWidget(self.button("Добавить карточку", self.add_card_slot))
         self.reload_source_button = self._button(
             "Перезагрузить выбранный файл",
             self.reload_selected_source,
@@ -919,6 +936,16 @@ class MainWindow(QMainWindow):
             slot.urlsDropped.connect(self.handle_dropped_urls)
             side_row.addWidget(slot, 1)
         edit_layout.addLayout(side_row)
+        card_row = QHBoxLayout()
+        self.card_selector = QComboBox()
+        self.card_selector.setAccessibleName("Выбор карточки для редактирования")
+        self.card_selector.currentIndexChanged.connect(
+            lambda i: self.select_side(self.card_selector.itemData(i)) if i >= 0 else None
+        )
+        card_row.addWidget(self.card_selector, 1)
+        card_row.addWidget(self.button("Копии…", lambda: self.duplicate_active_card()))
+        card_row.addWidget(self.button("Убрать карточку", lambda: self.remove_side()))
+        edit_layout.addLayout(card_row)
         self.source_label = QLabel("Сторона не назначена")
         self.source_label.setWordWrap(True)
         set_widget_property(self.source_label, "status", "muted")
@@ -1007,6 +1034,14 @@ class MainWindow(QMainWindow):
         self.guides_toggle.toggled.connect(self.preview.set_guides_visible)
         guides.addStretch()
         preview_layout.addLayout(guides)
+        sheet_row = QHBoxLayout()
+        self.sheet_selector = QComboBox()
+        self.sheet_selector.setAccessibleName("Лист A4 для предпросмотра")
+        self.sheet_selector.currentIndexChanged.connect(self.select_sheet)
+        sheet_row.addWidget(self.sheet_selector, 1)
+        sheet_row.addWidget(self.button("Добавить лист", self.add_sheet_page))
+        sheet_row.addWidget(self.button("Удалить лист", self.remove_sheet_page))
+        preview_layout.addLayout(sheet_row)
         preview_layout.addWidget(self.preview, 1)
         preview_layout.addLayout(self.view_toolbar(self.preview))
         preview_note = QLabel(
@@ -1027,7 +1062,7 @@ class MainWindow(QMainWindow):
         form = QFormLayout(self.card_group)
         self.size_mode = QComboBox()
         self.size_mode.setAccessibleName("Режим физического размера карточки")
-        self.size_mode.addItem("Удостоверение · 85,60 × 53,98 мм", "id1")
+        self.size_mode.addItem("ID-1 · 85,60 × 53,98 мм", "id1")
         self.size_mode.addItem("Исходные пропорции + ширина", "aspect")
         self.size_mode.addItem("Произвольный размер", "custom")
         form.addRow(self.size_mode)
@@ -1037,6 +1072,12 @@ class MainWindow(QMainWindow):
         form.addRow("Ширина", self.width)
         form.addRow("Высота", self.height)
         form.addRow("Радиус углов", self.radius)
+        self.preset_selector = QComboBox()
+        self.preset_selector.setAccessibleName("Пользовательские размеры карточки")
+        self.preset_selector.currentIndexChanged.connect(self.apply_size_preset)
+        form.addRow(self.preset_selector)
+        form.addRow(self.button("Сохранить размер…", lambda: self.save_size_preset()))
+        form.addRow(self.button("Поменять ширину и высоту", self.swap_size_orientation))
         self.ratio_label = QLabel()
         self.ratio_label.setWordWrap(True)
         form.addRow(self.ratio_label)
@@ -1068,7 +1109,21 @@ class MainWindow(QMainWindow):
         self.template.setAccessibleName("Шаблон расположения карточек на A4")
         self.template.addItem("Друг под другом", "vertical")
         self.template.addItem("Рядом", "horizontal")
+        self.template.addItem("Список карточек", "list")
+        self.template.addItem("Сетка / фотографии", "grid")
         form.addRow("Шаблон", self.template)
+        self.multi_page = QCheckBox("Многостраничный режим")
+        self.multi_page.setToolTip(
+            "Переносить не поместившиеся карточки на следующие листы без изменения размеров"
+        )
+        self.multi_page.toggled.connect(self.layout_options_changed)
+        self.columns = QSpinBox()
+        self.columns.setRange(1, 20)
+        self.columns.setValue(2)
+        self.columns.setAccessibleName("Количество столбцов сетки")
+        self.columns.valueChanged.connect(self.layout_options_changed)
+        form.addRow(self.multi_page)
+        form.addRow("Столбцов сетки", self.columns)
         self.gap = self.spin(
             0, 150, 15, accessible_name="Промежуток между карточками в миллиметрах"
         )
@@ -1593,6 +1648,7 @@ class MainWindow(QMainWindow):
             item.setIcon(render_source_item_icon(source, badges, self.theme_palette))
 
     def _sync_side_slots(self) -> None:
+        self._sync_multi_controls()
         for side, slot in self.side_slots.items():
             active = self.active_side == side
             card = self.cards.get(side)
@@ -1966,7 +2022,13 @@ class MainWindow(QMainWindow):
         self._load_source_for_side(side, source)
 
     def assign_source_by_id(self, side: str, source_id: str) -> bool:
-        if self._closing or self._closed or side not in SIDE_NAMES:
+        if (
+            self._closing
+            or self._closed
+            or side not in SIDE_NAMES
+            and side not in self.cards
+            and side not in self.load_generation
+        ):
             return False
         source = self._source_registry.get(source_id)
         if source is None:
@@ -1992,6 +2054,8 @@ class MainWindow(QMainWindow):
         )
 
     def _load_source_for_side(self, side: str, source: Source):
+        self.load_generation.setdefault(side, 0)
+        self.inspector_request_id.setdefault(side, 0)
         if self.draft_side == side:
             self._clear_draft()
         self.load_generation[side] += 1
@@ -2009,6 +2073,13 @@ class MainWindow(QMainWindow):
             if self.draft_side == side:
                 self._clear_draft()
             original, points, display, found = result
+            buffers = {
+                id(c.original): c.original.nbytes for key, c in self.cards.items() if key != side
+            }
+            buffers[id(original)] = original.nbytes
+            if sum(buffers.values()) > 512 * 1024 * 1024:
+                fail_load("Исходники назначенных карточек превышают лимит памяти 512 МиБ.")
+                return
             card = Card(source, original, points, display=display)
             self.cards[side] = card
             self._needs_contour_review.add(side)
@@ -2020,7 +2091,7 @@ class MainWindow(QMainWindow):
                 if found
                 else "Контур не найден. Укажите четыре угла вручную или перетащите точки."
             )
-            self._record_history(f"Назначение: {SIDE_NAMES[side]}")
+            self._record_history(f"Назначение: {side_name(side)}")
             if self.active_side == side:
                 self.show_card()
             self._sync_side_slots()
@@ -2102,7 +2173,7 @@ class MainWindow(QMainWindow):
 
     def remove_side(self, side: str | None = None):
         target_side = self.active_side if side is None else side
-        if target_side not in SIDE_NAMES:
+        if target_side not in self.load_generation:
             return
         if self.draft_side == target_side:
             self._clear_draft()
@@ -2112,7 +2183,7 @@ class MainWindow(QMainWindow):
         self.pdf_worker.cancel_key(("load_side", target_side))
         removed = self.cards.pop(target_side, None)
         if removed is not None:
-            self._record_history(f"Удаление: {SIDE_NAMES[target_side]}")
+            self._record_history(f"Удаление: {side_name(target_side)}")
         self.refresh_inspectors()
         if target_side == self.active_side:
             self.show_card()
@@ -2121,7 +2192,7 @@ class MainWindow(QMainWindow):
         self.layout_changed()
 
     def select_side(self, side: str):
-        if side not in SIDE_NAMES:
+        if side not in SIDE_NAMES and side not in self.cards and side not in self.load_generation:
             return
         self._side_selection_seq += 1
         had_draft = False
@@ -2278,6 +2349,7 @@ class MainWindow(QMainWindow):
             self._clear_draft()
         self.layout_generation += 1
         self.sheet = None
+        self.sheets = ()
         self._sync_toolbar_for_active_mode()
         self.layout_message.setText(message)
         set_widget_property(self.layout_message, "status", "")
@@ -2425,8 +2497,6 @@ class MainWindow(QMainWindow):
         self._sync_side_slots()
 
         def work():
-            if card.revision != revision:
-                return None
             validate_quad(points, *source_size)
             cropped = cached if cached is not None else rectify(card.original, turns, points)
             rendered = round_corners(cropped, radius, size.resolve(cropped.size))
@@ -2475,7 +2545,29 @@ class MainWindow(QMainWindow):
                     set_widget_property(self.layout_message, "status", "error")
                     self.tabs.setTabText(1, "Предпросмотр A4 · исправьте выделение")
 
-        self.submit(work, done, failed)
+        job_key = (
+            self._render_epoch,
+            id(card.original),
+            turns,
+            tuple(tuple(p) for p in points),
+            radius,
+            size,
+            update_display,
+        )
+        if job_key in self._card_render_jobs:
+            self._card_render_jobs[job_key].append((done, failed))
+            return
+        self._card_render_jobs[job_key] = [(done, failed)]
+
+        def complete(result):
+            for success, _ in self._card_render_jobs.pop(job_key, ()):
+                success(result)
+
+        def failure(message):
+            for _, error in self._card_render_jobs.pop(job_key, ()):
+                error(message)
+
+        self.submit(work, complete, failure)
 
     def current_layout(self):
         if self.preview.is_layout_dragging:
@@ -2487,6 +2579,8 @@ class MainWindow(QMainWindow):
             self.offset_x.value(),
             self.offset_y.value(),
             self.crop_marks_toggle.isChecked(),
+            self.multi_page.isChecked(),
+            self.columns.value(),
         )
 
     def on_layout_drag_started(self):
@@ -2553,7 +2647,8 @@ class MainWindow(QMainWindow):
             self.redo_button.setToolTip("Нечего повторять (Ctrl+Y / Ctrl+Shift+Z)")
 
     def _record_history(self, label: str):
-        snap = WorkspaceSnapshot.from_state(self.cards, self.current_layout(), self.annotations)
+        self._ensure_sheet_ids()
+        snap = self.current_workspace_snapshot()
         result = self.history.push(snap, label)
         self._sync_history_controls()
         self._sync_dirty_ui()
@@ -2602,12 +2697,15 @@ class MainWindow(QMainWindow):
         self._restore_snapshot(snapshot, f"Повторено{suffix}.{mem_note}")
 
     def _restore_snapshot(self, snapshot: WorkspaceSnapshot, status_message: str):
+        self._render_epoch += 1
         self._text_commit_timer.stop()
         self._text_dirty_for_history = False
         self._text_draft_error = None
         self._clear_draft()
         self.layout_timer.stop()
-        for side in ("front", "back"):
+        for side in set(self.load_generation) | set(snapshot.card_map()):
+            self.load_generation.setdefault(side, 0)
+            self.inspector_request_id.setdefault(side, 0)
             self.load_generation[side] += 1
             self.pending_loads.discard(side)
             self.pdf_worker.cancel_key(("load_side", side))
@@ -2619,6 +2717,17 @@ class MainWindow(QMainWindow):
             self._card_revision_seq += 1
             card = Card.from_snapshot(card_snap, revision=self._card_revision_seq)
             old_card = previous_cards.get(side)
+            if old_card is None:
+                old_card = next(
+                    (
+                        c
+                        for c in previous_cards.values()
+                        if c.original is card_snap.original
+                        and c.display_turns == card.turns
+                        and c.display is not None
+                    ),
+                    None,
+                )
             if (
                 old_card is not None
                 and old_card.original is card_snap.original
@@ -2630,6 +2739,10 @@ class MainWindow(QMainWindow):
             restored[side] = card
         self.cards = restored
         self.annotations = list(snapshot.annotations)
+        self.sheet_ids = list(snapshot.sheet_ids)
+        self.presets = list(snapshot.presets)
+        if self.active_sheet_id not in self.sheet_ids:
+            self.active_sheet_id = self.sheet_ids[0]
         if self.selected_annotation_id is not None and all(
             a.id != self.selected_annotation_id for a in self.annotations
         ):
@@ -2645,6 +2758,8 @@ class MainWindow(QMainWindow):
             self.offset_x.setValue(snapshot.layout.offset_x_mm)
             self.offset_y.setValue(snapshot.layout.offset_y_mm)
             self.crop_marks_toggle.setChecked(snapshot.layout.crop_marks)
+            self.multi_page.setChecked(snapshot.layout.multi_page)
+            self.columns.setValue(snapshot.layout.columns)
             if self.active_side not in self.cards and self.cards:
                 next_side = next(iter(self.cards))
                 self.active_side = next_side
@@ -2666,6 +2781,209 @@ class MainWindow(QMainWindow):
                 self.render_card(side, update_display=(card.display is None))
         else:
             self.refresh_sheet()
+
+    def _slot_keys(self):
+        return [s for s in ("front", "back") if s in self.cards] + [
+            s for s in self.cards if s not in ("front", "back")
+        ]
+
+    def _page_annotations(self):
+        return [a for a in self.annotations if a.sheet_id == self.active_sheet_id]
+
+    def _ensure_sheet_ids(self):
+        try:
+            sizes = {
+                side: card.size.resolve(quad_size(card.points)) for side, card in self.cards.items()
+            }
+            needed = len(arrange_pages(sizes, self.current_layout()))
+        except ValueError:
+            return
+        while len(self.sheet_ids) < needed:
+            self.sheet_ids.append("a4-" + secrets.token_hex(8))
+        self._sync_multi_controls()
+
+    def _sync_multi_controls(self):
+        if not hasattr(self, "card_selector"):
+            return
+        self.card_selector.blockSignals(True)
+        self.card_selector.clear()
+        for index, side in enumerate(self._slot_keys(), 1):
+            name = side_name(side) if side in SIDE_NAMES else f"Карточка {index}"
+            self.card_selector.addItem(f"{name} · {self.cards[side].source.label}", side)
+        self.card_selector.setCurrentIndex(self.card_selector.findData(self.active_side))
+        self.card_selector.blockSignals(False)
+        self.sheet_selector.blockSignals(True)
+        self.sheet_selector.clear()
+        for index, sid in enumerate(self.sheet_ids, 1):
+            self.sheet_selector.addItem(f"Лист {index} из {len(self.sheet_ids)}", sid)
+        if self.active_sheet_id not in self.sheet_ids:
+            self.active_sheet_id = self.sheet_ids[0]
+        self.sheet_selector.setCurrentIndex(self.sheet_ids.index(self.active_sheet_id))
+        self.sheet_selector.blockSignals(False)
+        self.columns.setEnabled(self.template.currentData() == "grid")
+        self.preset_selector.blockSignals(True)
+        self.preset_selector.clear()
+        self.preset_selector.addItem("Пользовательские размеры…", None)
+        for preset in self.presets:
+            orientation = "книжная" if preset.orientation == "portrait" else "альбомная"
+            self.preset_selector.addItem(
+                f"{preset.label} · {preset.width_mm:g} × {preset.height_mm:g} мм · {orientation}",
+                preset.id,
+            )
+        self.preset_selector.blockSignals(False)
+
+    def add_card_slot(self):
+        if self._closing or self._closed or self._project_loading:
+            return
+        if len(self.cards) + len(self.pending_loads) >= MAX_SLOTS:
+            self.show_error(f"Допускается не более {MAX_SLOTS} карточек.")
+            return
+        source_item = self.sources.currentItem()
+        if source_item is None:
+            self.show_error("Сначала выберите исходный файл или страницу слева.")
+            return
+        self._load_source_for_side(
+            "slot-" + secrets.token_hex(8), source_item.data(Qt.ItemDataRole.UserRole)
+        )
+
+    def duplicate_active_card(self, count=None):
+        self._flush_text_history()
+        card = self.cards.get(self.active_side)
+        if card is None or card.ready_revision != card.revision or self.is_drafting():
+            self.show_error("Выберите обработанную карточку и завершите выделение.")
+            return
+        maximum = MAX_SLOTS - len(self.cards) - len(self.pending_loads)
+        if maximum < 1:
+            self.show_error(f"Допускается не более {MAX_SLOTS} карточек.")
+            return
+        if count is None:
+            count, ok = QInputDialog.getInt(
+                self, "Повторить карточку", "Количество дополнительных копий:", 1, 1, maximum
+            )
+            if not ok:
+                return
+        if type(count) is not int or not 1 <= count <= maximum:
+            raise ValueError("Некорректное количество копий.")
+        for _ in range(count):
+            slot_id = "slot-" + secrets.token_hex(8)
+            self.cards[slot_id] = replace(card)
+            self.load_generation[slot_id] = 0
+            self.inspector_request_id[slot_id] = 0
+            if self.active_side in self._needs_contour_review:
+                self._needs_contour_review.add(slot_id)
+        self._record_history("Добавление копий карточки")
+        self._sync_side_slots()
+        self.layout_changed()
+
+    def select_sheet(self, index):
+        if not 0 <= index < len(self.sheet_ids):
+            return
+        self._flush_text_history()
+        self._clear_draft()
+        self.active_sheet_id = self.sheet_ids[index]
+        self.selected_annotation_id = None
+        self._text_draft_error = None
+        self._sync_multi_controls()
+        self._sync_text_inspector()
+        self.layout_changed()
+
+    def add_sheet_page(self):
+        self._flush_text_history()
+        if len(self.sheet_ids) >= MAX_SHEETS:
+            self.show_error(f"Допускается не более {MAX_SHEETS} листов.")
+            return
+        self.multi_page.blockSignals(True)
+        self.multi_page.setChecked(True)
+        self.multi_page.blockSignals(False)
+        sid = "a4-" + secrets.token_hex(8)
+        self.sheet_ids.append(sid)
+        self.active_sheet_id = sid
+        self.selected_annotation_id = None
+        self._record_history("Добавление листа A4")
+        self._sync_text_inspector()
+        self.layout_changed()
+
+    def remove_sheet_page(self):
+        self._flush_text_history()
+        if len(self.sheet_ids) == 1:
+            self.show_error("Нельзя удалить последний лист A4.")
+            return
+        if (self.sheet is None and self.cards) or self.is_drafting() or self.pending_loads:
+            self.show_error(
+                "Дождитесь предпросмотра и завершите текущую правку перед удалением листа."
+            )
+            return
+        index = self.sheet_ids.index(self.active_sheet_id)
+        doomed = {p.side for p in self.sheets[index].placements} if self.sheets else set()
+        for side in doomed:
+            self.cards.pop(side, None)
+            self.load_generation[side] += 1
+            self.inspector_request_id[side] += 1
+        self.annotations = [a for a in self.annotations if a.sheet_id != self.active_sheet_id]
+        self.sheet_ids.pop(index)
+        self.active_sheet_id = self.sheet_ids[min(index, len(self.sheet_ids) - 1)]
+        self.selected_annotation_id = None
+        if self.active_side not in self.cards:
+            self.active_side = next(iter(self.cards), "front")
+        self._needs_contour_review.difference_update(doomed)
+        self._record_history("Удаление листа с карточками и надписями")
+        self.show_card()
+        self._sync_side_slots()
+        self._sync_text_inspector()
+        self.refresh_inspectors()
+        self.layout_changed()
+
+    def save_size_preset(self, label=None):
+        card = self.cards.get(self.active_side)
+        if card is None:
+            return
+        width, height = card.size.resolve(quad_size(card.points))
+        width, height = round(width, 2), round(height, 2)
+        orientation = "portrait" if width < height else "landscape"
+        if label is None:
+            label, ok = QInputDialog.getText(
+                self,
+                "Сохранить пользовательский размер",
+                f"Название для {width:g} × {height:g} мм "
+                f"({'книжная' if orientation == 'portrait' else 'альбомная'} ориентация):",
+            )
+            if not ok:
+                return
+        try:
+            if len(self.presets) >= 64:
+                raise ValueError("Допускается не более 64 пользовательских размеров.")
+            preset = SizePreset(
+                "preset-" + secrets.token_hex(8), label.strip(), width, height, orientation
+            )
+        except ValueError as exc:
+            self.show_error(str(exc))
+            return
+        self.presets.append(preset)
+        self._record_history("Сохранение пользовательского размера")
+        self._sync_multi_controls()
+
+    def apply_size_preset(self, index):
+        if self.syncing:
+            return
+        preset_id = self.preset_selector.itemData(index)
+        preset = next((p for p in self.presets if p.id == preset_id), None)
+        card = self.cards.get(self.active_side)
+        if card is None or preset is None:
+            return
+        card.size = preset.card_size()
+        self._record_history("Применение пользовательского размера")
+        self._sync_controls()
+        self.render_card(self.active_side)
+
+    def swap_size_orientation(self):
+        card = self.cards.get(self.active_side)
+        if card is None:
+            return
+        width, height = card.size.resolve(quad_size(card.points))
+        card.size = CardSize("custom", round(height, 2), round(width, 2))
+        self._record_history("Изменение ориентации размера")
+        self._sync_controls()
+        self.render_card(self.active_side)
 
     def _next_annotation_id(self) -> str:
         self._annotation_id_seq += 1
@@ -2730,6 +3048,7 @@ class MainWindow(QMainWindow):
             opacity=1.0,
             align="left",
             is_watermark=False,
+            sheet_id=self.active_sheet_id,
         )
         self.annotations.append(candidate)
         self.selected_annotation_id = ann_id
@@ -2763,6 +3082,7 @@ class MainWindow(QMainWindow):
             opacity=0.25,
             align="center",
             is_watermark=True,
+            sheet_id=self.active_sheet_id,
         )
         self.tabs.setCurrentIndex(1)
         self.annotations.append(preset)
@@ -3006,7 +3326,7 @@ class MainWindow(QMainWindow):
             ann_id: render_text_annotation_rgba(lay, dpi=150.0) for ann_id, lay in layouts.items()
         }
         self.preview.set_annotations(
-            self.annotations,
+            self._page_annotations(),
             layouts=layouts,
             rendered=rendered,
             valid_map=valid_map,
@@ -3040,7 +3360,7 @@ class MainWindow(QMainWindow):
             self.layout_message.setText("Загрузка выбранной стороны…")
             return
         errors = [
-            f"✕ {SIDE_NAMES[side]}: {card.error}" for side, card in self.cards.items() if card.error
+            f"✕ {side_name(side)}: {card.error}" for side, card in self.cards.items() if card.error
         ]
         if errors:
             self.layout_message.setText("\n".join(errors))
@@ -3060,7 +3380,7 @@ class MainWindow(QMainWindow):
                 for ann_id, lay in layouts.items()
             }
             self.preview.set_annotations(
-                self.annotations,
+                self._page_annotations(),
                 layouts=layouts,
                 rendered=rendered,
                 valid_map=valid_map,
@@ -3077,13 +3397,28 @@ class MainWindow(QMainWindow):
                 side: card.size.resolve(card.rendered.size) for side, card in self.cards.items()
             }
             layout = self.current_layout()
-            placements = arrange(sizes, layout)
-            sheet = Sheet(
-                {side: card.rendered for side, card in self.cards.items()},
-                placements,
-                crop_marks=layout.crop_marks,
-                annotations=tuple(self.annotations),
+            page_placements = arrange_pages(sizes, layout)
+            if not layout.multi_page and len(self.sheet_ids) != 1:
+                raise ValueError("Удалите лишние листы или включите многостраничный режим.")
+            if len(page_placements) > len(self.sheet_ids):
+                raise ValueError("Недостаточно листов для карточек. Измените компоновку.")
+            sheets = tuple(
+                Sheet(
+                    {p.side: self.cards[p.side].rendered for p in placements},
+                    placements,
+                    crop_marks=layout.crop_marks,
+                    annotations=tuple(a for a in self.annotations if a.sheet_id == sid),
+                )
+                for sid, placements in zip(
+                    self.sheet_ids,
+                    (
+                        *page_placements,
+                        *([] for _ in range(len(self.sheet_ids) - len(page_placements))),
+                    ),
+                    strict=True,
+                )
             )
+            sheet = sheets[self.sheet_ids.index(self.active_sheet_id)]
         except ValueError as exc:
             self.layout_message.setText(f"✕ {exc}")
             set_widget_property(self.layout_message, "status", "error")
@@ -3111,6 +3446,7 @@ class MainWindow(QMainWindow):
                 return
             base_preview, overlays = result
             self.sheet = sheet
+            self.sheets = sheets
             self.preview.set_sheet(base_preview, sheet.placements, layout)
             self.preview.set_annotations(
                 sheet.annotations,
@@ -3124,11 +3460,17 @@ class MainWindow(QMainWindow):
             set_widget_property(self.layout_message, "status", "ok")
             count = len(sheet.placements)
             review_sides = [
-                SIDE_NAMES[side]
+                side_name(side)
                 for side in ("front", "back")
                 if side in self.cards and side in self._needs_contour_review
             ]
-            header = f"✓ Готово к экспорту · На листе: {count} из 2 сторон."
+            header = (
+                f"✓ Готово к экспорту · На листе: {count} из 2 сторон."
+                if len(self.cards) <= 2
+                and len(sheets) == 1
+                and all(k in SIDE_NAMES for k in self.cards)
+                else f"✓ Готово к экспорту · Листов: {len(sheets)} · Карточек: {len(self.cards)} · На этом листе: {count}."
+            )
             if sheet.crop_marks:
                 warning = crop_marks(sheet.placements).warning
                 if warning:
@@ -3143,7 +3485,7 @@ class MainWindow(QMainWindow):
                 header
                 + "\n"
                 + "\n".join(
-                    f"{SIDE_NAMES[p.side]}: {p.width_mm:.2f} × {p.height_mm:.2f} мм"
+                    f"{side_name(p.side)}: {p.width_mm:.2f} × {p.height_mm:.2f} мм"
                     for p in sheet.placements
                 )
             )
@@ -3228,7 +3570,13 @@ class MainWindow(QMainWindow):
                 )
 
     def current_workspace_snapshot(self) -> WorkspaceSnapshot:
-        return WorkspaceSnapshot.from_state(self.cards, self.current_layout(), self.annotations)
+        return WorkspaceSnapshot.from_state(
+            self.cards,
+            self.current_layout(),
+            self.annotations,
+            tuple(self.sheet_ids),
+            tuple(self.presets),
+        )
 
     def can_export_now(self) -> bool:
         return bool(self.sheet is not None and not self.is_drafting() and not self.pending_loads)
@@ -3648,6 +3996,7 @@ class MainWindow(QMainWindow):
             crop_marks=snap.crop_marks,
             annotations=snap.annotations,
         )
+        frozen_sheets = snapshot_sheets(self.sheets) if len(self.sheets) > 1 else (frozen_sheet,)
         self._save_generation += 1
         save_gen = self._save_generation
 
@@ -3657,6 +4006,7 @@ class MainWindow(QMainWindow):
                 captured_snapshot=captured_snapshot,
                 snap=snap,
                 frozen_sheet=frozen_sheet,
+                frozen_sheets=frozen_sheets,
                 card_paths=card_paths,
                 close_on_success=close_on_success,
             )
@@ -3675,6 +4025,7 @@ class MainWindow(QMainWindow):
                 captured_snapshot=captured_snapshot,
                 snap=snap,
                 frozen_sheet=frozen_sheet,
+                frozen_sheets=frozen_sheets,
                 card_paths=card_paths,
                 close_on_success=close_on_success,
             )
@@ -3690,6 +4041,37 @@ class MainWindow(QMainWindow):
         self.submit(validate_sources, on_validated, on_validate_failed)
         return True
 
+    def _select_sheet_set_target(self, kind, count):
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Сохранить все листы A4",
+            f"Документы_A4.{kind}",
+            f"{kind.upper()} (*.{kind})",
+            options=QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if not path:
+            return None
+        target = Path(path).with_suffix("." + kind).absolute()
+        destinations = export_destinations(target, kind, count)
+        self.original_guard.register_many(self.original_paths)
+        existing = tuple(p for p in destinations if p.exists())
+        try:
+            check_destinations(destinations, self.original_guard, existing)
+        except (ValueError, OSError) as exc:
+            self.show_error(str(exc))
+            return None
+        if existing:
+            answer = QMessageBox.question(
+                self,
+                "Заменить файлы набора?",
+                "Будут заменены следующие файлы:\n" + "\n".join(str(p) for p in existing),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return None
+        return target, existing
+
     def _prompt_and_export(
         self,
         kind: str,
@@ -3697,31 +4079,47 @@ class MainWindow(QMainWindow):
         captured_snapshot: WorkspaceSnapshot,
         snap,
         frozen_sheet: Sheet,
+        frozen_sheets: tuple[Sheet, ...],
         card_paths: tuple[Path, ...],
         close_on_success: bool,
     ) -> bool:
-        selection = self.select_and_guard_save_target(
-            title="Сохранить лист A4",
-            default_name=f"Документы_A4.{kind}",
-            file_filter=f"{kind.upper()} (*.{kind})",
-            suffix=f".{kind}",
-            extra_protected_paths=card_paths
-            + tuple(card.source.path for card in self.cards.values()),
-        )
-        if selection is None:
-            self._pending_close_after_export = False
-            return False
-        target, overwrite = selection
+        if len(frozen_sheets) > 1:
+            self.original_guard.register_many(card_paths)
+            selection = self._select_sheet_set_target(kind, len(frozen_sheets))
+            if selection is None:
+                self._pending_close_after_export = False
+                return False
+            target, overwrite_paths = selection
+            overwrite = False
+        else:
+            selection = self.select_and_guard_save_target(
+                title="Сохранить лист A4",
+                default_name=f"Документы_A4.{kind}",
+                file_filter=f"{kind.upper()} (*.{kind})",
+                suffix=f".{kind}",
+                extra_protected_paths=card_paths
+                + tuple(card.source.path for card in self.cards.values()),
+            )
+            if selection is None:
+                self._pending_close_after_export = False
+                return False
+            target, overwrite = selection
+            overwrite_paths = (target,) if overwrite else ()
+        output_paths = export_destinations(target, kind, len(frozen_sheets))
         self._pending_close_after_export = close_on_success
 
         def done(_):
             if self._closing or self._closed:
                 return
-            self.checkpoints.mark_exported(kind, captured_snapshot, snap.revisions, target)
+            self.checkpoints.mark_exported(kind, captured_snapshot, snap.revisions, output_paths[0])
             self.last_exported_revisions[kind] = snap.revisions
-            self.export_path = target
+            self.export_path = output_paths[0]
             self._sync_dirty_ui()
-            self.statusBar().showMessage(f"Сохранено: {target}")
+            self.statusBar().showMessage(
+                f"Сохранено: {target}"
+                if len(output_paths) == 1
+                else f"Сохранены все PNG ({len(output_paths)}): {target.parent}"
+            )
             self.finish_workspace_export_close()
 
         def failed(message):
@@ -3729,8 +4127,18 @@ class MainWindow(QMainWindow):
             if not (self._closing or self._closed):
                 self.show_error(message)
 
-        self.submit(
-            lambda: export_sheet(
+        def work():
+            if len(frozen_sheets) > 1:
+                return export_sheets(
+                    frozen_sheets,
+                    target,
+                    kind,
+                    overwrite_paths=overwrite_paths,
+                    pdf_worker=self.pdf_worker,
+                    original_guard=self.original_guard,
+                    source_fingerprints=snap.source_fingerprints,
+                )
+            return export_sheet(
                 frozen_sheet,
                 target,
                 kind,
@@ -3738,10 +4146,9 @@ class MainWindow(QMainWindow):
                 pdf_worker=self.pdf_worker,
                 original_guard=self.original_guard,
                 source_fingerprints=snap.source_fingerprints,
-            ),
-            done,
-            failed,
-        )
+            )
+
+        self.submit(work, done, failed)
         return True
 
     def open_export(self):
