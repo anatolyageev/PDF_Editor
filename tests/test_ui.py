@@ -9,9 +9,16 @@ import pytest
 from PIL import Image
 from PySide6.QtCore import QByteArray, QMimeData, QPointF, Qt, QUrl
 from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QImage
-from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox, QPushButton
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QMessageBox,
+    QPushButton,
+    QStackedWidget,
+)
 
-from cardprint.export import OriginalGuard
+from cardprint.export import OriginalGuard, atomic_write_file
 from cardprint.imaging import full_quad
 from cardprint.pdf_worker import PdfWorkerClient
 from cardprint.ui.editor import ImageView
@@ -25,11 +32,15 @@ from cardprint.ui.theme import (
 )
 from cardprint.ui.window import (
     BASE_WINDOW_TITLE,
+    MODE_CARDS,
+    MODE_PDF,
     SOURCE_BADGES_ROLE,
     SOURCE_DRAG_MIME,
     SOURCE_ID_ROLE,
     InspectorDialog,
     MainWindow,
+    PdfPlaceholderWorkspace,
+    PdfWorkspaceBase,
 )
 
 REAL_PROMPT_UNSAVED = MainWindow._prompt_unsaved_changes
@@ -2156,3 +2167,340 @@ def test_text_inspector_retains_native_typing_shortcuts(qtbot, tmp_path, synthet
     assert len(window.annotations) == 1
     assert window.history.undo_depth >= depth_after_place
     window.close()
+
+
+class DummyPdfWorkspace(PdfWorkspaceBase):
+    """Minimal Mode 2 test double verifying shell routing, state isolation, and shared guards."""
+
+    mode_label = "Редактор PDF"
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.activated_count = 0
+        self.deactivated_count = 0
+        self.open_count = 0
+        self.save_count = 0
+        self.escape_count = 0
+        self.dropped_paths: list = []
+        self.selected_page = 0
+        self.zoom_factor = 1.0
+        self.undo_stack: list[str] = []
+        self.redo_stack: list[str] = []
+        self.saved_index = 0
+        self.source_path = None
+        self.last_saved_path = None
+
+    def on_activated(self) -> None:
+        self.activated_count += 1
+
+    def on_deactivated(self) -> None:
+        self.deactivated_count += 1
+
+    def open_document(self) -> None:
+        self.open_count += 1
+        self.stateChanged.emit()
+
+    def register_source(self, path) -> None:
+        self.source_path = path
+        if self.host is not None:
+            self.host.register_original(path)
+        self.stateChanged.emit()
+
+    def push_edit(self, label: str) -> None:
+        self.undo_stack.append(label)
+        self.redo_stack.clear()
+        self.stateChanged.emit()
+
+    def can_save(self) -> bool:
+        return len(self.undo_stack) > self.saved_index
+
+    def save_document(self, *, close_on_success: bool = False) -> bool:
+        if self.host is None or not self.can_save():
+            return False
+        extra = (self.source_path,) if self.source_path is not None else ()
+        selection = self.host.select_and_guard_save_target(
+            title="Сохранить новый PDF",
+            default_name="Редактированный.pdf",
+            file_filter="PDF (*.pdf)",
+            suffix=".pdf",
+            extra_protected_paths=extra,
+        )
+        if selection is None:
+            return False
+        target, overwrite = selection
+        payload = ("EDIT:" + "|".join(self.undo_stack)).encode("utf-8")
+        atomic_write_file(
+            target,
+            lambda staging: staging.write_bytes(payload),
+            overwrite=overwrite,
+            original_guard=self.host.original_guard,
+        )
+        self.saved_index = len(self.undo_stack)
+        self.last_saved_path = target
+        self.save_count += 1
+        self.stateChanged.emit()
+        if close_on_success:
+            self.host._pending_close_after_export = True
+            self.host.finish_workspace_export_close()
+        return True
+
+    def can_undo(self) -> bool:
+        return bool(self.undo_stack)
+
+    def undo_label(self) -> str | None:
+        return self.undo_stack[-1] if self.undo_stack else None
+
+    def undo(self) -> None:
+        if not self.undo_stack:
+            return
+        self.redo_stack.append(self.undo_stack.pop())
+        self.stateChanged.emit()
+
+    def can_redo(self) -> bool:
+        return bool(self.redo_stack)
+
+    def redo_label(self) -> str | None:
+        return self.redo_stack[-1] if self.redo_stack else None
+
+    def redo(self) -> None:
+        if not self.redo_stack:
+            return
+        self.undo_stack.append(self.redo_stack.pop())
+        self.stateChanged.emit()
+
+    def is_dirty(self) -> bool:
+        return len(self.undo_stack) != self.saved_index
+
+    def handle_dropped_urls(self, urls: list[QUrl]) -> None:
+        self.dropped_paths.extend(u.toLocalFile() for u in urls if u.isLocalFile())
+        self.stateChanged.emit()
+
+    def handle_escape(self) -> bool:
+        self.escape_count += 1
+        return True
+
+
+def test_dual_mode_shell_defaults_to_cards_and_keeps_pdf_placeholder_disabled(qtbot, tmp_path):
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.show()
+
+    assert isinstance(window.workspace_stack, QStackedWidget)
+    assert window.workspace_stack.count() == 2
+    assert window.workspace_stack.currentIndex() == 0
+    assert window.active_mode == MODE_CARDS
+
+    # Segmented switcher keeps Mode 1 active and Mode 2 disabled as an honest placeholder.
+    assert window.cards_mode_button.isEnabled()
+    assert window.cards_mode_button.isChecked()
+    assert window.pdf_mode_button.isCheckable()
+    assert not window.pdf_mode_button.isEnabled()
+    assert "в разработке" in window.pdf_mode_button.text().lower()
+    assert isinstance(window.pdf_workspace, PdfPlaceholderWorkspace)
+    assert window.pdf_workspace.is_placeholder
+    assert not window.pdf_workspace.isEnabled()
+
+    # Placeholder stays disabled and refuses mode activation.
+    assert not window.set_mode(MODE_PDF)
+    assert window.active_mode == MODE_CARDS
+    assert window.workspace_stack.currentIndex() == 0
+    assert window.cards_mode_button.isChecked()
+    assert "в разработке" in window.statusBar().currentMessage().lower()
+
+    # Dropping local files while placeholder is mounted does not break Mode 1 and only primary CTA is pdf_button.
+    primary_buttons = [
+        btn for btn in window.findChildren(QPushButton) if btn.property("variant") == "primary"
+    ]
+    assert primary_buttons == [window.pdf_button]
+    assert window.preview_nav_button.isVisible()
+    assert window.png_button.isVisible()
+
+    # Placeholder itself rejects direct drop routing when tested in isolation.
+    pdf_file = tmp_path / "sample.pdf"
+    _make_multipage_pdf(pdf_file, pages=1)
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(pdf_file))])
+    enter, drop = _dispatch_drop(window.pdf_placeholder, mime)
+    assert not enter.isAccepted() and not drop.isAccepted()
+
+    window.close()
+    qtbot.waitUntil(lambda: window._closed, timeout=10000)
+
+
+def test_dual_mode_switching_preserves_state_zoom_selection_undo_and_routes_actions(
+    qtbot, tmp_path, synthetic_card
+):
+    window, controller = _setup_front_with_controller(qtbot, tmp_path, synthetic_card)
+    pdf_ws = DummyPdfWorkspace(window)
+    window.set_pdf_workspace(pdf_ws)
+    assert window.pdf_mode_button.isEnabled()
+
+    # Build Mode 1 state: custom side radius, A4 text annotation, zoom/pan, and Undo history.
+    window.radius.setValue(4.0)
+    ann = window.place_text_at(60.0, 60.0)
+    assert ann is not None
+    controller.drain()
+    window.editor.zoom(1.6)
+    window.preview.zoom(1.4)
+    editor_scale_before = window.editor.transform().m11()
+    preview_scale_before = window.preview.transform().m11()
+    cards_depth_before = window.history.undo_depth
+    front_card_before = window.cards["front"]
+    window.tabs.setCurrentIndex(0)
+
+    # Switch to Mode 2 via segmented switcher click.
+    qtbot.mouseClick(window.pdf_mode_button, Qt.MouseButton.LeftButton)
+    assert window.active_mode == MODE_PDF
+    assert window.workspace_stack.currentIndex() == 1
+    assert pdf_ws.activated_count == 1
+    assert window.add_button.text() == "Открыть PDF"
+    assert window.add_button.isEnabled()
+    assert not window.preview_nav_button.isVisible()
+    assert not window.png_button.isVisible()
+    assert window.pdf_button.text() == "Сохранить новый PDF"
+    assert not window.pdf_button.isEnabled()
+    assert not window.undo_button.isEnabled()
+
+    # Background Mode 1 sheet invalidation/refresh must NOT clobber Mode 2 toolbar state.
+    pdf_ws.push_edit("Текст PDF")
+    assert window.pdf_button.isEnabled()
+    window.invalidate_sheet()
+    assert window.pdf_button.isEnabled()
+    window.refresh_sheet()
+    controller.drain()
+    assert window.pdf_button.isEnabled()
+    assert not window.png_button.isVisible()
+
+    # Preserve Mode 2 zoom, selection, and Undo stack across actions & shortcuts.
+    pdf_ws.selected_page = 2
+    pdf_ws.zoom_factor = 1.75
+    pdf_ws.setFocus()
+    qtbot.keyClick(pdf_ws, Qt.Key.Key_O, modifier=Qt.KeyboardModifier.ControlModifier)
+    assert pdf_ws.open_count == 1
+    window._shortcut_undo()
+    assert pdf_ws.undo_stack == []
+    assert not window.undo_button.isEnabled() and window.redo_button.isEnabled()
+    window._shortcut_redo()
+    assert pdf_ws.undo_stack == ["Текст PDF"]
+    qtbot.keyClick(pdf_ws, Qt.Key.Key_Escape)
+    assert pdf_ws.escape_count == 1
+
+    # Drag-and-drop while in Mode 2 routes strictly to pdf_workspace, not Mode 1 sources list.
+    sources_before = window.sources.count()
+    drop_pdf = tmp_path / "mode2_drop.pdf"
+    _make_multipage_pdf(drop_pdf, pages=1)
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(drop_pdf))])
+    _dispatch_drop(window, mime)
+    assert pdf_ws.dropped_paths == [str(drop_pdf)]
+    assert window.sources.count() == sources_before
+
+    # Switch back to Mode 1 and confirm Mode 1 & Mode 2 state/zoom/selection/Undo survived.
+    qtbot.mouseClick(window.cards_mode_button, Qt.MouseButton.LeftButton)
+    assert window.active_mode == MODE_CARDS
+    assert pdf_ws.deactivated_count == 1
+    assert window.workspace_stack.currentIndex() == 0
+    assert window.cards["front"] is front_card_before
+    assert window.cards["front"].radius == 4.0
+    assert len(window.annotations) == 1
+    assert window.history.undo_depth == cards_depth_before
+    assert window.editor.transform().m11() == pytest.approx(editor_scale_before)
+    assert window.preview.transform().m11() == pytest.approx(preview_scale_before)
+    assert window.undo_button.isEnabled()
+    assert window.preview_nav_button.isVisible() and window.png_button.isVisible()
+
+    # Switch once more to Mode 2 and confirm its state stayed intact.
+    assert window.set_mode(MODE_PDF)
+    assert pdf_ws.selected_page == 2
+    assert pdf_ws.zoom_factor == pytest.approx(1.75)
+    assert pdf_ws.undo_stack == ["Текст PDF"]
+    window.close()
+
+
+def test_dual_mode_shared_original_guard_and_dirty_close_guard(
+    qtbot, tmp_path, synthetic_card, monkeypatch
+):
+    errors: list[str] = []
+    questions: list[str] = []
+    seen_texts: list[str] = []
+    chosen_btn = {}
+    choices = ["Отмена", "Сохранить PDF", "Сохранить PDF"]
+
+    def fake_exec(box):
+        seen_texts.append(box.text())
+        pick = choices.pop(0) if choices else "Выйти без сохранения"
+        for btn in box.buttons():
+            if btn.text() == pick:
+                chosen_btn[id(box)] = btn
+                break
+        return 0
+
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: errors.append(a[-1]))
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *a: (questions.append(a[-2]), QMessageBox.StandardButton.Yes)[1],
+    )
+    monkeypatch.setattr(QMessageBox, "exec", fake_exec)
+    monkeypatch.setattr(QMessageBox, "clickedButton", lambda box: chosen_btn.get(id(box)))
+    monkeypatch.setattr(MainWindow, "_prompt_unsaved_changes", REAL_PROMPT_UNSAVED)
+
+    window, controller = _setup_front_with_controller(qtbot, tmp_path, synthetic_card)
+    mode1_pdf = tmp_path / "mode1_import.pdf"
+    _make_multipage_pdf(mode1_pdf, pages=1)
+    window.import_paths([mode1_pdf])
+
+    def _pdf_imported():
+        controller.drain()
+        return window.sources.count() == 2 and not window.tasks
+
+    qtbot.waitUntil(_pdf_imported, timeout=15000)
+
+    pdf_original = tmp_path / "source_doc.pdf"
+    _make_multipage_pdf(pdf_original, pages=1)
+
+    pdf_ws = DummyPdfWorkspace(window)
+    window.set_pdf_workspace(pdf_ws)
+    pdf_ws.register_source(pdf_original)
+    pdf_ws.push_edit("Добавлен текст")
+
+    # 1. Shared original guard blocks Mode 2 from overwriting Mode 1's imported PDF without overwrite prompt.
+    assert window.set_mode(MODE_PDF)
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(mode1_pdf), ""))
+    assert not pdf_ws.save_document()
+    assert errors and not questions
+
+    # 2. Shared original guard blocks Mode 1 from overwriting Mode 2's registered original.
+    errors.clear()
+    assert window.set_mode(MODE_CARDS)
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(pdf_original), ""))
+    assert window.save("pdf")
+    controller.drain()
+    assert errors and not questions
+
+    # 3. Close guard when BOTH workspaces are dirty: saving Mode 1 keeps window open while Mode 2 stays dirty.
+    window.close()
+    assert not window._closed
+    assert "Карточки на A4" in seen_texts[-1] and "Редактор PDF" in seen_texts[-1]
+
+    cards_out = tmp_path / "cards_out.pdf"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(cards_out), ""))
+    window.close()
+    controller.drain()
+    assert cards_out.exists()
+    assert not window.is_cards_dirty()
+    assert window.is_pdf_workspace_dirty()
+    assert not window._closed  # Must NOT close while Mode 2 still has unsaved changes.
+
+    # Now only Mode 2 is dirty: saving an existing non-original file confirms replacement and closes cleanly.
+    pdf_out = tmp_path / "pdf_out.pdf"
+    pdf_out.write_bytes(b"old-output")
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(pdf_out), ""))
+    window.close()
+    assert questions  # Confirmed replacement of non-original existing file.
+    assert (
+        pdf_out.read_bytes()
+        == b"EDIT:\xd0\x94\xd0\xbe\xd0\xb1\xd0\xb0\xd0\xb2\xd0\xbb\xd0\xb5\xd0\xbd \xd1\x82\xd0\xb5\xd0\xba\xd1\x81\xd1\x82"
+    )
+    assert window._closed

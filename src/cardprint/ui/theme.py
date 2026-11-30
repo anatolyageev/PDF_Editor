@@ -393,6 +393,51 @@ QPushButton[variant="danger"]:disabled {{
     color: {p.text_muted};
     border-color: {p.divider};
 }}
+QFrame[role="segmentedSwitcher"] {{
+    background-color: {p.panel_bg};
+    border: 1px solid {p.border};
+    border-radius: 9px;
+    padding: 2px;
+}}
+QPushButton[variant="segment"] {{
+    background-color: transparent;
+    color: {p.text_secondary};
+    border: 1px solid transparent;
+    border-radius: 7px;
+    padding: 5px 12px;
+    min-height: 20px;
+    font-weight: 500;
+}}
+QPushButton[variant="segment"]:hover {{
+    background-color: {p.subtle_bg};
+    color: {p.text_primary};
+}}
+QPushButton[variant="segment"]:focus {{
+    border: 2px solid {p.border_focus};
+    padding: 4px 11px;
+}}
+QPushButton[variant="segment"]:checked {{
+    background-color: {p.accent};
+    color: {p.accent_text};
+    border-color: {p.accent};
+    font-weight: 600;
+}}
+QPushButton[variant="segment"]:disabled {{
+    background-color: transparent;
+    color: {p.text_muted};
+    border-color: transparent;
+}}
+QFrame[panel="placeholder"] {{
+    background-color: {p.card_bg};
+    border: 1px dashed {p.border};
+    border-radius: 12px;
+    padding: 24px;
+}}
+QLabel[role="placeholderTitle"] {{
+    font-size: 16px;
+    font-weight: 600;
+    color: {p.text_primary};
+}}
 QComboBox, QDoubleSpinBox, QSpinBox, QLineEdit {{
     background-color: {p.input_bg};
     color: {p.text_primary};

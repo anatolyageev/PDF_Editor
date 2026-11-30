@@ -1,6 +1,6 @@
 # Project Status and Handoff
 
-Updated: **2026-11-27**. Version in `pyproject.toml`: **0.1.0**.
+Updated: **2026-11-30**. Version in `pyproject.toml`: **0.1.0**.
 This is persistent context for a new chat; understanding the project does not require
 access to the original conversation.
 
@@ -335,13 +335,57 @@ reported against commit `051d9b5` before proceeding to `T-02`:
   PDF/PNG Cyrillic export, dragging, double-click/Delete, bounds blocking, and native
   text-input shortcuts.
 - Next ready task in [TASKS.md](TASKS.md): `T-09` (dual-mode workspace shell using
-  shared save guards); not started.
+  shared save guards).
+
+### `T-09` (2026-11-30) — Dual-mode workspace shell using shared save guards
+
+- Added segmented switcher and placeholder card QSS styling (`segmentedSwitcher`,
+  `QPushButton[variant="segment"]`, `panel="placeholder"`, `role="placeholderTitle"`)
+  in `src/cardprint/ui/theme.py` using existing semantic `ThemePalette` tokens.
+- Added `MODE_CARDS`, `MODE_PDF`, `PdfWorkspaceBase`, and the disabled development
+  placeholder `PdfPlaceholderWorkspace` in `src/cardprint/ui/window.py`.
+- Refactored `MainWindow` around a central `QStackedWidget` controlled by a top
+  segmented switcher («Карточки на A4» / disabled «Редактор PDF (в разработке)»):
+  - Switching modes preserves Mode 1 and Mode 2 state, selection, zoom, and Undo
+    stacks independently, flushing coalesced text edits and clearing only transient
+    drafts while keeping background `invalidate_sheet`/`refresh_sheet` updates from
+    overwriting Mode 2 toolbar controls.
+  - Top toolbar actions («Добавить файлы»/«Открыть PDF», «Отменить», «Повторить»,
+    «Сохранить PDF»/«Сохранить новый PDF»), shortcuts (`Ctrl+O`, `Ctrl+S`, `Ctrl+Z`,
+    `Ctrl+Y` / `Ctrl+Shift+Z`, `Esc`), theme propagation, and drag-and-drop URLs
+    route strictly to the active workspace while preserving native text-input
+    editing shortcuts.
+  - Extracted shared `select_and_guard_save_target` and `register_original` helpers
+    reusing `OriginalGuard` across modes (no duplicate save implementation) and
+    extended dirty/close checks (`is_cards_dirty`, `is_pdf_workspace_dirty`,
+    `has_unsaved_changes`, `finish_workspace_export_close`, `_in_close_event`) so
+    closing protects unsaved work in either or both workspaces cleanly.
+- Added `DummyPdfWorkspace` and 3 dual-mode Qt tests in `tests/test_ui.py` covering
+  the disabled placeholder, state/zoom/selection/Undo preservation and action/drop
+  routing across mode switches, bidirectional original protection, overwrite
+  confirmation, and single-/dual-workspace dirty close guards.
+- Next ready task in [TASKS.md](TASKS.md): `T-10` (PDF Editor core engine
+  `pdf_editor.py`); not started.
 
 ## Recorded implementation verification
 
-The following results were obtained **after completing `T-08` on 2026-11-27**
+The following results were obtained **after completing `T-09` on 2026-11-30**
 (Linux, Python **3.14.2**, `spawn` child process, Qt `offscreen`; native Windows
 and macOS remain unverified):
+
+| Check | Result and scope |
+| --- | --- |
+| `uv run python -u -m pytest -v tests/test_ui.py -k dual_mode` | **3 passed** (`1.60s`), Qt `offscreen` (prior to 1-file `ruff format` pass). |
+| `uv run pytest -q tests/test_export.py tests/test_ui.py` | **59 passed** (`31.32s`), Qt `offscreen` (prior to 1-file `ruff format` pass). |
+| `uv run ruff check src tests scripts` | All checks passed (after final edit and formatting). |
+| `uv run ruff format --check src tests scripts` | 24 files already formatted (after final edit and formatting). |
+| `uv run python -u -m pytest -v --durations=10` | **113 passed**, **1 warning** (`50.49s`), Qt `offscreen` (after final edit and formatting). |
+
+The full run showed the same pre-existing `PytestUnraisableExceptionWarning` on
+`BytesIO` finalization (`BufferError: Existing exports of data: object cannot be
+re-sized`); `gui_smoke.py` was not rerun for `T-09`.
+
+Previous `T-08` verification (2026-11-27):
 
 | Check | Result and scope |
 | --- | --- |

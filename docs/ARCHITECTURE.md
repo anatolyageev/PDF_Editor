@@ -28,7 +28,7 @@ entry point calls `cardprint.app:main`. The project uses a `src/` layout and Hat
 | [ui/theme.py](../src/cardprint/ui/theme.py) | `ThemePalette` (`light` / `dark`), `QPalette` + QSS stylesheet generation (`variant` button hierarchy, semantic `status` labels, card-style panels), and `QSettings` persistence. |
 | [ui/icons.py](../src/cardprint/ui/icons.py) | Bundled inline monochrome SVG icons rendered and palette-tinted via `QSvgRenderer` at `1×` / `2×` DPI with bounded LRU caching. |
 | [ui/editor.py](../src/cardprint/ui/editor.py) | QGraphicsView-based ImageView, draggable Handle objects, four-point input, draft selection/nudge transactions, outside mask, live validation, numbered handles, bounded original-pixel loupe, canvas shortcuts, theme-aware colors, zoom, and pan; `SheetView` adds an A4 mm scene, rulers/margin guides, and transactional group positioning. |
-| [ui/window.py](../src/cardprint/ui/window.py) | MainWindow, InspectorDialog, `SourceListWidget`, `SideSlotCard` slots with `Лиц.` / `Обр.` badges, drag-and-drop file/thumbnail import, contextual right panels, theme toggle, task coordination, and export actions. |
+| [ui/window.py](../src/cardprint/ui/window.py) | Dual-mode `MainWindow` shell (`QStackedWidget` + segmented mode switcher, `PdfWorkspaceBase`, disabled `PdfPlaceholderWorkspace`), `InspectorDialog`, `SourceListWidget`, `SideSlotCard` slots with `Лиц.` / `Обр.` badges, active-workspace routing, shared save/original/dirty guards, theme toggle, and task coordination. |
 | [ui/tasks.py](../src/cardprint/ui/tasks.py) | `QRunnable` `Task` for pure image work and `PdfTaskBridge` for delivering `PdfWorkerClient` results onto the GUI thread. |
 | [tests/](../tests/) | Geometry, model, worker, processing, export, and Qt integration tests using artificial data. |
 | [scripts/](../scripts/) | Example generation and a GUI smoke test that saves screenshots and exports. |
@@ -244,13 +244,17 @@ or moved until the user reloads it explicitly («Перезагрузить вы
 `MainWindow.save` freezes an immutable `ExportSnapshot`, `Sheet`, and `WorkspaceSnapshot`
 before pre-dialog background source validation and modal file/overwrite dialogs so
 concurrent sheet invalidations cannot raise `AttributeError` or mismatch the captured
-revisions, recording `last_exported_revisions` and `WorkspaceCheckpoints.mark_exported`
-only upon successful completion. Failed or cancelled exports leave dirty state intact,
-edits made while an export runs leave the workspace dirty with the open button relabelled
-as an earlier export, and `MainWindow.closeEvent` prompts before discarding unexported
-edits (offering cancel, discard, or saving PDF when exportable). Zoom, pan, and focus do
-not affect checkpoints, and undoing back to a matching checkpoint clears the dirty
-indicator.
+revisions, delegating target selection, shared `OriginalGuard` enforcement, and replace
+confirmation to `MainWindow.select_and_guard_save_target` / `register_original` (which
+Mode 2 workspaces also share) and recording `last_exported_revisions` and
+`WorkspaceCheckpoints.mark_exported` only upon successful completion. Failed or cancelled
+exports leave dirty state intact, edits made while an export runs leave the workspace
+dirty with the open button relabelled as an earlier export, and `MainWindow.closeEvent`
+checks `has_unsaved_changes` across both workspaces before discarding unexported edits
+(offering cancel, discard, or saving PDF when exportable; saving one workspace never
+auto-closes via `finish_workspace_export_close` while the other remains dirty). Zoom,
+pan, mode switches, and focus do not affect checkpoints, and undoing back to a matching
+checkpoint clears the dirty indicator.
 
 ## Extension points
 

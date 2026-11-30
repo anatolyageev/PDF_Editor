@@ -1,4 +1,5 @@
 import secrets
+from collections.abc import Iterable
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
@@ -29,6 +30,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QColorDialog,
     QComboBox,
@@ -53,6 +55,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSplitter,
+    QStackedWidget,
     QTabWidget,
     QTextEdit,
     QVBoxLayout,
@@ -128,6 +131,8 @@ from .theme import (
 )
 
 BASE_WINDOW_TITLE = "Карточки на A4 · локальная подготовка к печати"
+MODE_CARDS = "cards"
+MODE_PDF = "pdf"
 SUPPORTED_IMPORT_EXTENSIONS = frozenset({".pdf", ".jpg", ".jpeg", ".png"})
 SOURCE_DRAG_MIME = "application/x-cardprint-source-id"
 SOURCE_ID_ROLE = Qt.ItemDataRole.UserRole + 1
@@ -468,12 +473,150 @@ def thumbnail(image, limit=2000):
     return result
 
 
+class PdfWorkspaceBase(QWidget):
+    """Base interface for the secondary Mode 2 («Редактор PDF») workspace."""
+
+    stateChanged = Signal()
+    is_placeholder: bool = False
+    mode_label: str = "Редактор PDF"
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.host: MainWindow | None = None
+
+    def bind_host(self, host: "MainWindow") -> None:
+        self.host = host
+
+    def on_activated(self) -> None:
+        pass
+
+    def on_deactivated(self) -> None:
+        pass
+
+    def apply_theme_palette(self, palette: ThemePalette) -> None:
+        pass
+
+    def open_action_label(self) -> str:
+        return "Открыть PDF"
+
+    def open_action_tooltip(self) -> str:
+        return "Открыть локальный PDF для редактирования (Ctrl+O)"
+
+    def can_open(self) -> bool:
+        return True
+
+    def open_document(self) -> None:
+        pass
+
+    def save_action_label(self) -> str:
+        return "Сохранить новый PDF"
+
+    def save_action_tooltip(self) -> str:
+        return "Сохранить отредактированный PDF в новый файл (Ctrl+S)"
+
+    def can_save(self) -> bool:
+        return False
+
+    def save_document(self, *, close_on_success: bool = False) -> bool:
+        return False
+
+    def can_undo(self) -> bool:
+        return False
+
+    def undo_label(self) -> str | None:
+        return None
+
+    def undo(self) -> None:
+        pass
+
+    def can_redo(self) -> bool:
+        return False
+
+    def redo_label(self) -> str | None:
+        return None
+
+    def redo(self) -> None:
+        pass
+
+    def is_dirty(self) -> bool:
+        return False
+
+    def can_export_now(self) -> bool:
+        return self.can_save()
+
+    def has_active_tasks(self) -> bool:
+        return False
+
+    def handle_dropped_urls(self, urls: list[QUrl]) -> None:
+        pass
+
+    def handle_escape(self) -> bool:
+        return False
+
+    def cancel_pending(self) -> None:
+        pass
+
+    def shutdown(self) -> None:
+        pass
+
+
+class PdfPlaceholderWorkspace(PdfWorkspaceBase):
+    """Disabled development placeholder for Mode 2 until T-11 is implemented."""
+
+    is_placeholder: bool = True
+    mode_label: str = "Редактор PDF (в разработке)"
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("pdf_placeholder_workspace")
+        self.setAccessibleName("Редактор PDF находится в разработке")
+        self.setEnabled(False)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(24, 24, 24, 24)
+        outer.addStretch()
+
+        card = QFrame()
+        card.setMaximumWidth(560)
+        set_widget_property(card, "panel", "placeholder")
+        card_layout = QVBoxLayout(card)
+        card_layout.setSpacing(10)
+
+        pill = QLabel("В разработке")
+        pill.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        set_widget_property(pill, "pill", "status")
+        set_widget_property(pill, "status", "info")
+        card_layout.addWidget(pill, 0, Qt.AlignmentFlag.AlignCenter)
+
+        title = QLabel("Редактор PDF · в разработке")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        set_widget_property(title, "role", "placeholderTitle")
+        card_layout.addWidget(title)
+
+        body = QLabel(
+            "Отдельный режим просмотра, добавления кириллического текста, подписей "
+            "и заполнения PDF находится в разработке и будет подключён на следующем этапе.\n"
+            "Сейчас используйте режим «Карточки на A4»."
+        )
+        body.setWordWrap(True)
+        body.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        set_widget_property(body, "status", "muted")
+        card_layout.addWidget(body)
+
+        outer.addWidget(card, 0, Qt.AlignmentFlag.AlignCenter)
+        outer.addStretch()
+
+    def can_open(self) -> bool:
+        return False
+
+
 class MainWindow(QMainWindow):
     def __init__(
         self, pdf_worker: PdfWorkerClient | None = None, *, settings: QSettings | None = None
     ):
         super().__init__()
         self._settings = settings
+        self.active_mode: str = MODE_CARDS
         self.theme_name = load_saved_theme(self._settings)
         self.theme_palette: ThemePalette = get_palette(self.theme_name)
         self._themed_buttons: list[tuple[QPushButton, str, str]] = []
@@ -521,6 +664,7 @@ class MainWindow(QMainWindow):
         self._closing = False
         self._closed = False
         self._pending_close_after_export = False
+        self._in_close_event = False
         self._discard_confirmed = False
         self._build_ui()
         self.layout_timer = QTimer(self)
@@ -550,11 +694,55 @@ class MainWindow(QMainWindow):
         outer = QVBoxLayout(root)
         outer.setContentsMargins(10, 10, 10, 8)
         outer.setSpacing(8)
+
+        mode_bar = QHBoxLayout()
+        mode_bar.setSpacing(6)
+        self.mode_switcher = QFrame()
+        set_widget_property(self.mode_switcher, "role", "segmentedSwitcher")
+        switcher_layout = QHBoxLayout(self.mode_switcher)
+        switcher_layout.setContentsMargins(2, 2, 2, 2)
+        switcher_layout.setSpacing(4)
+        self.cards_mode_button = self.button(
+            "Карточки на A4",
+            lambda: self.set_mode(MODE_CARDS),
+            variant="segment",
+            tooltip="Подготовка сторон документа и карточек на листе A4",
+            accessible_name="Режим: Карточки на A4",
+        )
+        self.cards_mode_button.setCheckable(True)
+        self.cards_mode_button.setChecked(True)
+        self.pdf_mode_button = self.button(
+            "Редактор PDF (в разработке)",
+            lambda: self.set_mode(MODE_PDF),
+            variant="segment",
+            tooltip="Режим «Редактор PDF» находится в разработке и будет доступен позже",
+            accessible_name="Режим: Редактор PDF (в разработке)",
+        )
+        self.pdf_mode_button.setCheckable(True)
+        self.pdf_mode_button.setEnabled(False)
+        self.mode_button_group = QButtonGroup(self)
+        self.mode_button_group.setExclusive(True)
+        self.mode_button_group.addButton(self.cards_mode_button, 0)
+        self.mode_button_group.addButton(self.pdf_mode_button, 1)
+        switcher_layout.addWidget(self.cards_mode_button)
+        switcher_layout.addWidget(self.pdf_mode_button)
+        mode_bar.addWidget(self.mode_switcher)
+        mode_bar.addStretch()
+        self.theme_button = self._button(
+            "Тёмная тема",
+            self.toggle_theme,
+            variant="ghost",
+            icon_name="theme_dark",
+            tooltip="Переключить светлую и тёмную тему оформления",
+        )
+        mode_bar.addWidget(self.theme_button)
+        outer.addLayout(mode_bar)
+
         toolbar = QHBoxLayout()
         toolbar.setSpacing(6)
         self.add_button = self._button(
             "Добавить файлы",
-            self.add_files,
+            self._on_open_clicked,
             variant="secondary",
             icon_name="add_files",
             tooltip="Добавить изображения или PDF с этого компьютера (Ctrl+O)",
@@ -562,14 +750,14 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self.add_button)
         self.undo_button = self._button(
             "Отменить",
-            self.undo,
+            self._on_undo_clicked,
             variant="ghost",
             icon_name="undo",
             tooltip="Отменить последнее действие (Ctrl+Z)",
         )
         self.redo_button = self._button(
             "Повторить",
-            self.redo,
+            self._on_redo_clicked,
             variant="ghost",
             icon_name="redo",
             tooltip="Повторить отменённое действие (Ctrl+Y / Ctrl+Shift+Z)",
@@ -585,14 +773,6 @@ class MainWindow(QMainWindow):
             tooltip="Перейти на вкладку «Предпросмотр A4»",
         )
         toolbar.addWidget(self.preview_nav_button)
-        self.theme_button = self._button(
-            "Тёмная тема",
-            self.toggle_theme,
-            variant="ghost",
-            icon_name="theme_dark",
-            tooltip="Переключить светлую и тёмную тему оформления",
-        )
-        toolbar.addWidget(self.theme_button)
         self.png_button = self._button(
             "PNG · 300 DPI",
             lambda: self.save("png"),
@@ -602,7 +782,7 @@ class MainWindow(QMainWindow):
         )
         self.pdf_button = self._button(
             "Сохранить PDF",
-            lambda: self.save("pdf"),
+            self._on_save_pdf_clicked,
             variant="primary",
             icon_name="save_pdf",
             tooltip="Сохранить готовый лист A4 в PDF без пересжатия карточек (Ctrl+S)",
@@ -621,9 +801,21 @@ class MainWindow(QMainWindow):
         self._redo_shift_shortcut = QShortcut(
             QKeySequence("Ctrl+Shift+Z"), self, activated=self._shortcut_redo
         )
+        self.workspace_stack = QStackedWidget()
+        self.cards_workspace_page = QWidget()
+        cards_page_layout = QVBoxLayout(self.cards_workspace_page)
+        cards_page_layout.setContentsMargins(0, 0, 0, 0)
         splitter = QSplitter()
         self.splitter = splitter
-        outer.addWidget(splitter, 1)
+        cards_page_layout.addWidget(splitter)
+        self.workspace_stack.addWidget(self.cards_workspace_page)
+        self.pdf_placeholder = PdfPlaceholderWorkspace(self)
+        self.pdf_workspace: PdfWorkspaceBase = self.pdf_placeholder
+        self.pdf_workspace.bind_host(self)
+        self.pdf_workspace.stateChanged.connect(self._sync_active_workspace_chrome)
+        self.workspace_stack.addWidget(self.pdf_placeholder)
+        self.workspace_stack.setCurrentIndex(0)
+        outer.addWidget(self.workspace_stack, 1)
 
         left = QWidget()
         left.setMinimumWidth(205)
@@ -1111,21 +1303,164 @@ class MainWindow(QMainWindow):
             return focused
         return None
 
+    def _on_open_clicked(self) -> None:
+        if self.active_mode == MODE_CARDS:
+            self.add_files()
+        elif self.pdf_workspace.can_open():
+            self.pdf_workspace.open_document()
+
+    def _on_save_pdf_clicked(self) -> None:
+        if self.active_mode == MODE_CARDS:
+            self.save("pdf")
+        elif self.pdf_workspace.can_save():
+            self.pdf_workspace.save_document()
+
+    def _on_undo_clicked(self) -> None:
+        if self.active_mode == MODE_CARDS:
+            self.undo()
+        else:
+            self.pdf_workspace.undo()
+
+    def _on_redo_clicked(self) -> None:
+        if self.active_mode == MODE_CARDS:
+            self.redo()
+        else:
+            self.pdf_workspace.redo()
+
     def _shortcut_undo(self) -> None:
         widget = self._focused_text_widget()
         if widget is not None:
             widget.undo()
             return
-        self._flush_text_history()
-        self.undo()
+        if self.active_mode == MODE_CARDS:
+            self._flush_text_history()
+            self.undo()
+        else:
+            self.pdf_workspace.undo()
 
     def _shortcut_redo(self) -> None:
         widget = self._focused_text_widget()
         if widget is not None:
             widget.redo()
             return
-        self._flush_text_history()
-        self.redo()
+        if self.active_mode == MODE_CARDS:
+            self._flush_text_history()
+            self.redo()
+        else:
+            self.pdf_workspace.redo()
+
+    def _sync_toolbar_for_active_mode(self) -> None:
+        if not hasattr(self, "add_button"):
+            return
+        if self.active_mode == MODE_CARDS:
+            self.add_button.setText("Добавить файлы")
+            self.add_button.setToolTip("Добавить изображения или PDF с этого компьютера (Ctrl+O)")
+            self.add_button.setEnabled(True)
+            self.preview_nav_button.setVisible(True)
+            self.png_button.setVisible(True)
+            ready = self.can_export_now()
+            self.png_button.setEnabled(ready)
+            self.pdf_button.setText("Сохранить PDF")
+            self.pdf_button.setToolTip(
+                "Сохранить готовый лист A4 в PDF без пересжатия карточек (Ctrl+S)"
+            )
+            self.pdf_button.setEnabled(ready)
+        else:
+            self.add_button.setText(self.pdf_workspace.open_action_label())
+            self.add_button.setToolTip(self.pdf_workspace.open_action_tooltip())
+            self.add_button.setEnabled(self.pdf_workspace.can_open())
+            self.preview_nav_button.setVisible(False)
+            self.png_button.setVisible(False)
+            self.pdf_button.setText(self.pdf_workspace.save_action_label())
+            self.pdf_button.setToolTip(self.pdf_workspace.save_action_tooltip())
+            self.pdf_button.setEnabled(self.pdf_workspace.can_save())
+
+    def _sync_active_workspace_chrome(self) -> None:
+        if self._closed:
+            return
+        self._sync_toolbar_for_active_mode()
+        self._sync_history_controls()
+        self._sync_dirty_ui()
+        if (
+            self._closing
+            and not self._closed
+            and not self.tasks
+            and not self.pdf_workspace.has_active_tasks()
+        ):
+            self.close()
+
+    def set_pdf_workspace(self, workspace: PdfWorkspaceBase) -> None:
+        if workspace is self.pdf_workspace:
+            return
+        old = self.pdf_workspace
+        try:
+            old.stateChanged.disconnect(self._sync_active_workspace_chrome)
+        except (RuntimeError, TypeError):
+            pass
+        if old.parent() is self.workspace_stack:
+            self.workspace_stack.removeWidget(old)
+            if old is not self.pdf_placeholder:
+                old.deleteLater()
+        self.pdf_workspace = workspace
+        self.workspace_stack.insertWidget(1, workspace)
+        workspace.bind_host(self)
+        workspace.stateChanged.connect(self._sync_active_workspace_chrome)
+        workspace.apply_theme_palette(self.theme_palette)
+        if workspace.is_placeholder:
+            self.pdf_mode_button.setEnabled(False)
+            self.pdf_mode_button.setText("Редактор PDF (в разработке)")
+            self.pdf_mode_button.setAccessibleName("Режим: Редактор PDF (в разработке)")
+            self.pdf_mode_button.setToolTip(
+                "Режим «Редактор PDF» находится в разработке и будет доступен позже"
+            )
+            if self.active_mode == MODE_PDF:
+                self.set_mode(MODE_CARDS)
+        else:
+            self.pdf_mode_button.setEnabled(True)
+            self.pdf_mode_button.setText(workspace.mode_label)
+            self.pdf_mode_button.setAccessibleName(f"Режим: {workspace.mode_label}")
+            self.pdf_mode_button.setToolTip("Открытие и редактирование локальных PDF-файлов")
+        self.workspace_stack.setCurrentIndex(0 if self.active_mode == MODE_CARDS else 1)
+        self._sync_active_workspace_chrome()
+
+    def set_mode(self, mode: str) -> bool:
+        if mode not in (MODE_CARDS, MODE_PDF):
+            raise ValueError(f"Unsupported workspace mode: {mode!r}")
+        if mode == MODE_PDF and self.pdf_workspace.is_placeholder:
+            self.cards_mode_button.setChecked(True)
+            self.statusBar().showMessage(
+                "Режим «Редактор PDF» находится в разработке и пока недоступен."
+            )
+            return False
+        if mode == self.active_mode:
+            self.cards_mode_button.setChecked(mode == MODE_CARDS)
+            self.pdf_mode_button.setChecked(mode == MODE_PDF)
+            return True
+
+        outgoing_page = (
+            self.cards_workspace_page if self.active_mode == MODE_CARDS else self.pdf_workspace
+        )
+        focused = QApplication.focusWidget()
+        if focused is not None and (
+            focused is outgoing_page or outgoing_page.isAncestorOf(focused)
+        ):
+            focused.clearFocus()
+
+        if self.active_mode == MODE_CARDS:
+            self._flush_text_history()
+            if self._clear_draft():
+                self.refresh_sheet()
+        else:
+            self.pdf_workspace.on_deactivated()
+
+        self.active_mode = mode
+        self.workspace_stack.setCurrentIndex(0 if mode == MODE_CARDS else 1)
+        self.cards_mode_button.setChecked(mode == MODE_CARDS)
+        self.pdf_mode_button.setChecked(mode == MODE_PDF)
+        if mode == MODE_PDF:
+            self.pdf_workspace.on_activated()
+        self._sync_active_workspace_chrome()
+        return True
 
     def eventFilter(self, watched, event):
         if watched is getattr(self, "text_content", None) and event.type() == QEvent.Type.FocusOut:
@@ -1144,6 +1479,8 @@ class MainWindow(QMainWindow):
         self.preview.set_accent_color(palette.accent)
         for inspector in list(self.inspectors):
             inspector.view.set_canvas_color(palette.canvas_bg)
+        if hasattr(self, "pdf_workspace"):
+            self.pdf_workspace.apply_theme_palette(palette)
         if self.active_side not in self.cards:
             self.editor.set_image(Image.new("RGB", (700, 440), palette.panel_bg))
         if palette.name == THEME_DARK:
@@ -1169,18 +1506,27 @@ class MainWindow(QMainWindow):
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
+            if self.active_mode == MODE_PDF and self.pdf_workspace.is_placeholder:
+                event.ignore()
+                return
             event.acceptProposedAction()
             return
         super().dragEnterEvent(event)
 
     def dragMoveEvent(self, event):
         if event.mimeData().hasUrls():
+            if self.active_mode == MODE_PDF and self.pdf_workspace.is_placeholder:
+                event.ignore()
+                return
             event.acceptProposedAction()
             return
         super().dragMoveEvent(event)
 
     def dropEvent(self, event):
         if event.mimeData().hasUrls():
+            if self.active_mode == MODE_PDF and self.pdf_workspace.is_placeholder:
+                event.ignore()
+                return
             event.acceptProposedAction()
             self.handle_dropped_urls(list(event.mimeData().urls()))
             return
@@ -1188,6 +1534,10 @@ class MainWindow(QMainWindow):
 
     def handle_dropped_urls(self, urls: list[QUrl]) -> None:
         if self._closing or self._closed:
+            return
+        if self.active_mode == MODE_PDF:
+            if not self.pdf_workspace.is_placeholder:
+                self.pdf_workspace.handle_dropped_urls(urls)
             return
         valid_paths, rejected = partition_dropped_urls(urls)
         if valid_paths:
@@ -1313,7 +1663,7 @@ class MainWindow(QMainWindow):
         self.tasks.pop(key, None)
         if not self.tasks:
             self.progress.hide()
-            if self._closing and not self._closed:
+            if self._closing and not self._closed and not self.pdf_workspace.has_active_tasks():
                 self.close()
 
     def show_error(self, message):
@@ -1806,6 +2156,12 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"✕ {error}" if error else self.draft_message or "")
 
     def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape and self.active_mode == MODE_PDF:
+            if self.pdf_workspace.handle_escape():
+                event.accept()
+                return
+            super().keyPressEvent(event)
+            return
         if event.key() == Qt.Key.Key_Escape and self.preview.is_layout_dragging:
             self.preview.cancel_layout_drag()
             event.accept()
@@ -1888,8 +2244,7 @@ class MainWindow(QMainWindow):
             self._clear_draft()
         self.layout_generation += 1
         self.sheet = None
-        self.pdf_button.setEnabled(False)
-        self.png_button.setEnabled(False)
+        self._sync_toolbar_for_active_mode()
         self.layout_message.setText(message)
         set_widget_property(self.layout_message, "status", "")
         self.preview.setEnabled(keep_preview)
@@ -2129,6 +2484,22 @@ class MainWindow(QMainWindow):
         self.layout_changed()
 
     def _sync_history_controls(self):
+        if self.active_mode == MODE_PDF:
+            can_undo = self.pdf_workspace.can_undo()
+            can_redo = self.pdf_workspace.can_redo()
+            self.undo_button.setEnabled(can_undo)
+            self.redo_button.setEnabled(can_redo)
+            if can_undo:
+                label = self.pdf_workspace.undo_label() or "Правка"
+                self.undo_button.setToolTip(f"Отменить: {label} (Ctrl+Z)")
+            else:
+                self.undo_button.setToolTip("Нечего отменять (Ctrl+Z)")
+            if can_redo:
+                label = self.pdf_workspace.redo_label() or "Правка"
+                self.redo_button.setToolTip(f"Повторить: {label} (Ctrl+Y / Ctrl+Shift+Z)")
+            else:
+                self.redo_button.setToolTip("Нечего повторять (Ctrl+Y / Ctrl+Shift+Z)")
+            return
         self.undo_button.setEnabled(self.history.can_undo)
         self.redo_button.setEnabled(self.history.can_redo)
         evicted_note = (
@@ -2712,8 +3083,7 @@ class MainWindow(QMainWindow):
                 valid_map=valid_map,
             )
             self.preview.setEnabled(True)
-            self.pdf_button.setEnabled(True)
-            self.png_button.setEnabled(True)
+            self._sync_toolbar_for_active_mode()
             self.tabs.setTabText(1, "Предпросмотр A4")
             set_widget_property(self.layout_message, "status", "ok")
             count = len(sheet.placements)
@@ -2827,9 +3197,71 @@ class MainWindow(QMainWindow):
     def can_export_now(self) -> bool:
         return bool(self.sheet is not None and not self.is_drafting() and not self.pending_loads)
 
+    def is_cards_dirty(self) -> bool:
+        return self.checkpoints.needs_close_confirmation(self.current_workspace_snapshot())
+
+    def is_pdf_workspace_dirty(self) -> bool:
+        return bool(self.pdf_workspace.is_dirty())
+
+    def has_unsaved_changes(self) -> bool:
+        return self.is_cards_dirty() or self.is_pdf_workspace_dirty()
+
+    def register_original(self, path: Path) -> None:
+        resolved = Path(path).resolve()
+        self.original_paths.add(resolved)
+        self.original_guard.register(resolved)
+
+    def select_and_guard_save_target(
+        self,
+        *,
+        title: str,
+        default_name: str,
+        file_filter: str,
+        suffix: str,
+        extra_protected_paths: Iterable[Path] = (),
+    ) -> tuple[Path, bool] | None:
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            title,
+            default_name,
+            file_filter,
+            options=QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if not path:
+            return None
+        target = Path(path)
+        normalized_suffix = suffix if suffix.startswith(".") else f".{suffix}"
+        if target.suffix.lower() != normalized_suffix.lower():
+            target = target.with_suffix(normalized_suffix)
+        self.original_guard.register_many(self.original_paths)
+        self.original_guard.register_many(extra_protected_paths)
+        try:
+            self.original_guard.assert_not_protected(target)
+        except OriginalOverwriteError as exc:
+            self.show_error(str(exc))
+            return None
+        overwrite = target.exists()
+        if overwrite:
+            answer = QMessageBox.question(
+                self,
+                "Заменить файл?",
+                f"Файл «{target.name}» уже существует. Заменить его?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return None
+        return target, overwrite
+
+    def finish_workspace_export_close(self) -> None:
+        if self._pending_close_after_export:
+            self._pending_close_after_export = False
+            if not self._in_close_event and not self.has_unsaved_changes():
+                self.close()
+
     def _sync_dirty_ui(self):
         snap = self.current_workspace_snapshot()
-        dirty = self.checkpoints.needs_close_confirmation(snap)
+        dirty = self.has_unsaved_changes()
         self.setWindowTitle(f"* {BASE_WINDOW_TITLE}" if dirty else BASE_WINDOW_TITLE)
         record = self.checkpoints.last_export_record()
         if record is not None and self.export_path is not None:
@@ -2856,8 +3288,19 @@ class MainWindow(QMainWindow):
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Question)
         box.setWindowTitle("Есть неэкспортированные изменения")
-        box.setText("Текущие правки ещё не экспортированы в PDF или PNG.")
-        box.setInformativeText("При закрытии окна неэкспортированные изменения будут потеряны.")
+        cards_dirty = self.is_cards_dirty()
+        pdf_dirty = self.is_pdf_workspace_dirty()
+        if cards_dirty and pdf_dirty:
+            box.setText(
+                "Есть неэкспортированные изменения в режимах «Карточки на A4» и «Редактор PDF»."
+            )
+            box.setInformativeText("При закрытии окна неэкспортированные изменения будут потеряны.")
+        elif pdf_dirty:
+            box.setText("Изменения в режиме «Редактор PDF» ещё не сохранены в новый PDF.")
+            box.setInformativeText("При закрытии окна несохранённые изменения будут потеряны.")
+        else:
+            box.setText("Текущие правки ещё не экспортированы в PDF или PNG.")
+            box.setInformativeText("При закрытии окна неэкспортированные изменения будут потеряны.")
         discard_btn = box.addButton("Выйти без сохранения", QMessageBox.ButtonRole.DestructiveRole)
         export_btn = (
             box.addButton("Сохранить PDF", QMessageBox.ButtonRole.AcceptRole)
@@ -2958,40 +3401,18 @@ class MainWindow(QMainWindow):
         card_paths: tuple[Path, ...],
         close_on_success: bool,
     ) -> bool:
-        path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Сохранить лист A4",
-            f"Документы_A4.{kind}",
-            f"{kind.upper()} (*.{kind})",
-            options=QFileDialog.Option.DontConfirmOverwrite,
+        selection = self.select_and_guard_save_target(
+            title="Сохранить лист A4",
+            default_name=f"Документы_A4.{kind}",
+            file_filter=f"{kind.upper()} (*.{kind})",
+            suffix=f".{kind}",
+            extra_protected_paths=card_paths
+            + tuple(card.source.path for card in self.cards.values()),
         )
-        if not path:
+        if selection is None:
             self._pending_close_after_export = False
             return False
-        target = Path(path)
-        if target.suffix.lower() != f".{kind}":
-            target = target.with_suffix(f".{kind}")
-        self.original_guard.register_many(self.original_paths)
-        self.original_guard.register_many(card_paths)
-        self.original_guard.register_many(card.source.path for card in self.cards.values())
-        try:
-            self.original_guard.assert_not_protected(target)
-        except OriginalOverwriteError as exc:
-            self._pending_close_after_export = False
-            self.show_error(str(exc))
-            return False
-        overwrite = target.exists()
-        if overwrite:
-            answer = QMessageBox.question(
-                self,
-                "Заменить файл?",
-                f"Файл «{target.name}» уже существует. Заменить его?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if answer != QMessageBox.StandardButton.Yes:
-                self._pending_close_after_export = False
-                return False
+        target, overwrite = selection
         self._pending_close_after_export = close_on_success
 
         def done(_):
@@ -3002,10 +3423,7 @@ class MainWindow(QMainWindow):
             self.export_path = target
             self._sync_dirty_ui()
             self.statusBar().showMessage(f"Сохранено: {target}")
-            if self._pending_close_after_export:
-                self._pending_close_after_export = False
-                if not self.checkpoints.needs_close_confirmation(self.current_workspace_snapshot()):
-                    self.close()
+            self.finish_workspace_export_close()
 
         def failed(message):
             self._pending_close_after_export = False
@@ -3037,34 +3455,50 @@ class MainWindow(QMainWindow):
         if self._closed:
             event.accept()
             return
-        if (
-            not self._closing
-            and not self._discard_confirmed
-            and self.checkpoints.needs_close_confirmation(self.current_workspace_snapshot())
-        ):
-            choice = self._prompt_unsaved_changes(can_export=self.can_export_now())
-            if choice == "cancel":
+        self._in_close_event = True
+        try:
+            if not self._closing and not self._discard_confirmed and self.has_unsaved_changes():
+                cards_dirty = self.is_cards_dirty()
+                pdf_dirty = self.is_pdf_workspace_dirty()
+                export_pdf_mode = (self.active_mode == MODE_PDF and pdf_dirty) or (
+                    pdf_dirty and not cards_dirty
+                )
+                can_export = (
+                    self.pdf_workspace.can_export_now()
+                    if export_pdf_mode
+                    else self.can_export_now()
+                )
+                choice = self._prompt_unsaved_changes(can_export=can_export)
+                if choice == "cancel":
+                    event.ignore()
+                    return
+                if choice == "export_pdf":
+                    if export_pdf_mode:
+                        self.pdf_workspace.save_document(close_on_success=True)
+                    else:
+                        self.save("pdf", close_on_success=True)
+                    if self.has_unsaved_changes() or self._pending_close_after_export:
+                        event.ignore()
+                        return
+                elif choice == "discard":
+                    self._discard_confirmed = True
+            self.layout_timer.stop()
+            self._clear_draft()
+            self.pdf_worker.cancel_pending(keep_exports=True)
+            self.pdf_workspace.cancel_pending()
+            if self.tasks or self.pdf_workspace.has_active_tasks():
+                self._closing = True
+                self.statusBar().showMessage("Завершение фоновых операций перед закрытием…")
+                self.centralWidget().setEnabled(False)
                 event.ignore()
-                return
-            if choice == "export_pdf":
-                event.ignore()
-                self.save("pdf", close_on_success=True)
-                return
-            if choice == "discard":
-                self._discard_confirmed = True
-        self.layout_timer.stop()
-        self._clear_draft()
-        self.pdf_worker.cancel_pending(keep_exports=True)
-        if self.tasks:
-            self._closing = True
-            self.statusBar().showMessage("Завершение фоновых операций перед закрытием…")
-            self.centralWidget().setEnabled(False)
-            event.ignore()
-        else:
-            self._closed = True
-            for dialog in list(self.inspectors):
-                dialog.close()
-            self.inspectors.clear()
-            if self._owns_pdf_worker:
-                self.pdf_worker.shutdown()
-            event.accept()
+            else:
+                self._closed = True
+                for dialog in list(self.inspectors):
+                    dialog.close()
+                self.inspectors.clear()
+                self.pdf_workspace.shutdown()
+                if self._owns_pdf_worker:
+                    self.pdf_worker.shutdown()
+                event.accept()
+        finally:
+            self._in_close_event = False
