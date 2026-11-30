@@ -42,6 +42,42 @@ kept invalid-selection errors visible during layout changes; made PDF page numbe
 visible beneath thumbnails; rejected corner ordering that would mirror the document;
 and added export support for filesystems without hard links.
 
+### `T-16` (2026-11-30) — Versioned `.cardprint` projects
+
+- Added `project.py`: strict, bounded v1 JSON with stable source/page IDs, fixed
+  `front`/`back` and `a4-1` identities, SHA-256/size fingerprints, relative source
+  paths, rotation/corners/radius/size, layout, and text annotations. Saves contain
+  no image buffers, credentials, Undo history, or PDF Editor session state.
+- Loading constructs a temporary session and revalidates sources before the GUI
+  swap. Invalid/newer/oversized projects, unavailable sources, failed password
+  authentication, cancellation, and stale completions preserve current work.
+  Explicit relink/reload preserves IDs and stays dirty until project Save.
+- Added the Russian «Проект карточек» menu with Open (`Ctrl+Shift+O`), Save
+  (`Ctrl+Shift+S`), Save As, and save/discard/cancel replacement/close guards.
+  Independent project and source checkpoints retain edits/imports made during
+  saving; PDF/PNG export does not acknowledge unsaved edits to an active project.
+- Extended `OriginalGuard` with a separate project registry and a live project-write
+  view. Ordinary exports protect opened/saved projects; explicit project saves
+  still protect all imported originals and aliases, including removed sources.
+  All writes use shared staging/publication and staged schema/source validation.
+- Project references to encrypted PDFs use existing password-aware worker requests
+  with retry/cancel. Credentials remain in memory outside snapshots and JSON and
+  are cleared on replacement/close. Ordinary Mode 1 PDF import/reload still needs
+  an unencrypted copy; A4 exports remain unencrypted raster copies. Mode 2 keeps
+  its independent encryption policy and session.
+- Added artificial-data round trips, moved directories/different CWD, relink and
+  exact-fingerprint reload approval, malformed/oversized input, original and
+  project alias protection, symlink Save As, changed-source/staged-save failures,
+  encrypted PDF reauthentication, and deterministic GUI lifecycle/checkpoint tests.
+- Limits: 2 MiB JSON, 128 source files, 512 referenced pages, 256 annotations,
+  8192 characters per annotation, one A4 sheet/two slots; valid printable geometry
+  and 0.01 mm physical control precision are required. Source documents must be
+  transferred separately. PDF Editor persistence and native Windows/macOS testing
+  remain outside this implementation. See ARCHITECTURE for schema/data flow.
+- Verification: full suite **185 passed**; Ruff lint and formatting passed.
+  Detailed commands and the pre-existing finalization warning are recorded below.
+- Next task in backlog order: `T-15`; it has not been started.
+
 ### `T-18` (2026-11-27) — Draft selection export blocking & inspector freshness
 
 - Added draft transaction tracking (`draftChanged` / `draftCancelled`, `is_drafting`)
@@ -444,6 +480,23 @@ reported against commit `051d9b5` before proceeding to `T-02`:
 
 ## Recorded implementation verification
 
+T-16 verification on **2026-11-30** (Linux, Python **3.14.2**, Qt `offscreen`):
+
+| Check actually run | Result |
+| --- | --- |
+| `uv run pytest -q tests/test_project.py` | **34 passed** (initial engine implementation). |
+| `uv run pytest -q tests/test_ui.py tests/test_model.py` | **72 passed**; pre-existing `BytesIO` shutdown warning. |
+| `uv run pytest -q tests/test_project.py tests/test_ui.py -k 'project'` | **46 passed**, 53 deselected (after expanded source/password regressions). |
+| `uv run pytest -q tests/test_project.py tests/test_ui.py -k 'project_save_before_replace or project_symlink'` | **2 passed**, 98 deselected (final close-mode/symlink changes). |
+| `uv run pytest -q` | **185 passed**, **1 warning** in the summary (`59.04s`), plus a shutdown finalization warning. |
+| `uv run ruff check src tests scripts` | All checks passed. |
+| `uv run ruff format --check src tests scripts` | **29 files** already formatted. |
+
+Both warning emissions concern the previously recorded `BytesIO` finalization
+`BufferError: Existing exports of data: object cannot be re-sized`; no suppression
+was added. Native display/Windows/macOS testing and the standalone GUI smoke script
+were not run for T-16. All fixtures are artificial.
+
 The following results were obtained **after completing `T-14` on 2026-11-30**
 (Linux, Python **3.14.2**, `spawn` child process, Qt `offscreen`, PyMuPDF `1.28.2`;
 native Windows and macOS remain unverified):
@@ -694,14 +747,15 @@ These describe the first version's boundaries, **not an approved implementation 
 - Automatic detection may include a shadow or surrounding background. Review and
   manual correction are required; shadows inside the selected card are intentionally retained.
 - PDFs are rasterized at 300 DPI; vector text is not preserved as vectors.
-  Password-protected PDFs are unsupported. Images, rendered pages, and results
-  are limited to 80 megapixels.
+  Ordinary Mode 1 import requires an unencrypted PDF; project restoration can
+  reauthenticate an encrypted reference. Mode 2 has separate password/encryption
+  support. Images, rendered pages, and results are limited to 80 megapixels.
 - An arbitrary quadrilateral's aspect ratio is estimated from its edge lengths;
   the true aspect ratio is not automatically recovered from a perspective photo.
 - Parametric Undo/Redo is implemented for CardPrint Mode (50 steps / 256 MiB
-  history-only budget); session save/restore, multi-document batch processing,
-  and direct printing remain unimplemented. Reset to original and opening
-  exported files are available.
+  history-only budget); Mode 1 session save/restore is implemented in `.cardprint`.
+  PDF Editor project persistence, multi-document batch processing and direct
+  printing remain unimplemented. Reset to original and opening exports are available.
 - No specialized ICC/CMYK color management. The working representation is RGB.
 - Geometry supports `front`/`back` on one A4 sheet. Single-side export is allowed,
   and the number of assigned sides is shown explicitly.

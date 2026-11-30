@@ -59,7 +59,7 @@ This backlog breaks down the planned v0.2+ design improvements and PDF writing/e
 | `T-12` | M3 · PDF Editor Mode | Add PDF whiteout boxes, quick stamps (`✓`, `✕`, date), and ink/PNG signatures | `DONE` | `T-11` |
 | `T-13` | M3 · PDF Editor Mode | Add interactive PDF form (`AcroForm`) field detection, editing, and export | `DONE` | `T-11` |
 | `T-14` | M3 · PDF Editor Mode | Add in-memory PDF password unlock and non-destructive page operations | `DONE` | `T-11`, `T-12`, `T-13` |
-| `T-16` | M4 · Productivity | Add `.cardprint` project save/load preserving parameters and annotations | `TODO` | `T-08`, `T-21` |
+| `T-16` | M4 · Productivity | Add `.cardprint` project save/load preserving parameters and annotations | `DONE` | `T-08`, `T-21` |
 | `T-15` | M4 · Productivity | Add verified/user size presets and multi-card / multi-page A4 layout support | `TODO` | `T-06`, `T-16` |
 | `T-17` | M4 · Productivity | Add direct printing with explicit scale and printable-area handling | `TODO` | `T-06`, `T-11` |
 | `T-22` | M4 · Productivity | Improve contour detection with an artificial benchmark | `TODO` | `T-19` |
@@ -468,7 +468,7 @@ This backlog breaks down the planned v0.2+ design improvements and PDF writing/e
 
 ### `T-16`: Add `.cardprint` project save/load preserving parameters and annotations
 
-- **Status:** `TODO`
+- **Status:** `DONE` (2026-11-30)
 - **Depends on:** `T-08`, `T-21`
 - **Goal:** Allow users to save and reopen CardPrint sessions (`.cardprint` JSON) storing edit parameters, layout, and annotations without duplicating source documents.
 - **Target files:**
@@ -485,6 +485,13 @@ This backlog breaks down the planned v0.2+ design improvements and PDF writing/e
 - **Verification:**
   - `uv run pytest -q tests/test_project.py tests/test_ui.py`
   - `uv run pytest -q && uv run ruff check src tests scripts && uv run ruff format --check src tests scripts`
+
+Observed T-16 verification (2026-11-30): initial project tests **34 passed**;
+UI/model checks **72 passed**; expanded project-focused checks **46 passed**;
+final close/symlink regression checks **2 passed**; full `uv run pytest -q`
+**185 passed**, **1 warning** in the summary plus a shutdown warning (the previously
+recorded `BytesIO` finalization issue); Ruff lint passed and **29 files** passed
+format checking. Qt used `offscreen`; native Windows/macOS were not tested.
 
 ---
 

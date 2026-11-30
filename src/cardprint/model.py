@@ -262,7 +262,7 @@ class ExportRecord:
 
 
 class WorkspaceCheckpoints:
-    """Content-based dirty tracking separating exports from future project saves."""
+    """Content-based dirty tracking separating exports from editable project saves."""
 
     def __init__(self, initial: WorkspaceSnapshot | None = None):
         self.initial_snapshot: WorkspaceSnapshot = (
@@ -312,9 +312,9 @@ class WorkspaceCheckpoints:
         return record is not None and current != record.snapshot
 
     def needs_close_confirmation(self, current: WorkspaceSnapshot) -> bool:
+        if self.project_checkpoint is not None:
+            return current != self.project_checkpoint
         if current == self.initial_snapshot:
-            return False
-        if self.project_checkpoint is not None and current == self.project_checkpoint:
             return False
         if self.is_any_export_current(current):
             return False

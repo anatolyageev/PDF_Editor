@@ -1,6 +1,6 @@
 # CardPrint Architecture
 
-This document describes version `0.1.0` as of 2026-11-27.
+This document describes version `0.1.0` as of 2026-11-30.
 Entry points: [README](../README.md), [agent instructions](../AGENTS.md),
 [project status](PROJECT_STATUS.md).
 
@@ -8,7 +8,7 @@ Entry points: [README](../README.md), [agent instructions](../AGENTS.md),
 
 Arrange the front and back of a card from photos or PDF pages on one white A4
 sheet with explicit physical dimensions. This is a desktop application with no
-server or database. Current session edits live in memory.
+server or database. Current session edits live in memory; Mode 1 parameters can be saved as `.cardprint` projects.
 
 Python 3.12+, PySide6, PyMuPDF, OpenCV (`opencv-python-headless`), NumPy, Pillow,
 ReportLab. `uv` manages the environment and dependencies. The `cardprint` console
@@ -24,6 +24,7 @@ entry point calls `cardprint.app:main`. The project uses a `src/` layout and Hat
 | [imaging.py](../src/cardprint/imaging.py) | Source, import, EXIF, batched PDF discovery via `pdf_worker`, pixel loading, contour detection, rotation, perspective correction, and white rounded corners. No Qt or top-level PyMuPDF dependency. |
 | [geometry.py](../src/cardprint/geometry.py) | ViewTransform, Quad, corner validation, CardSize, Layout, Placement, arrange, position_group, safe millimetre crop-mark segments, and `TextAnnotation`/`TextLayout` models. Independent of the UI. |
 | [fonts.py](../src/cardprint/fonts.py) | Packaged Cyrillic TrueType resolver (`assets/fonts/`), cmap glyph validation, thread-safe ReportLab TTF registration, Pillow font loader, and shared `TextLayout` engine. No Qt or PyMuPDF dependency. |
+| [project.py](../src/cardprint/project.py) | Versioned, bounded Mode 1 JSON validation, stable source/page/slot identities, relative paths, parameter-only save, source fingerprint/relink/authentication checks and temporary session construction. No Qt or PyMuPDF dependency. |
 | [model.py](../src/cardprint/model.py) | Pure-Python domain models (`Card`, `SIDE_NAMES`), memory-bounded parametric `UndoStack` (`CardSnapshot`, `WorkspaceSnapshot`), and `WorkspaceCheckpoints` (`ExportRecord`). No Qt dependency. |
 | [export.py](../src/cardprint/export.py) | Sheet, ExportSnapshot, OriginalGuard, SourceFingerprint, atomic_write_file, render_sheet, PDF/PNG output (cards, crop marks, vector/raster `TextAnnotation`), and staged PDF/PNG validation. No Qt dependency. |
 | [ui/theme.py](../src/cardprint/ui/theme.py) | `ThemePalette` (`light` / `dark`), `QPalette` + QSS stylesheet generation (`variant` button hierarchy, semantic `status` labels, card-style panels), and `QSettings` persistence. |
@@ -35,8 +36,7 @@ entry point calls `cardprint.app:main`. The project uses a `src/` layout and Hat
 | [tests/](../tests/) | Geometry, model, worker, processing, export, and Qt integration tests using artificial data. |
 | [scripts/](../scripts/) | Example generation and a GUI smoke test that saves screenshots and exports. |
 
-`Card` and the geometry/layout models are separated from the UI. Do not assume an
-additional persistence layer or a general-purpose PDF editing engine exists.
+`Card` and the geometry/layout models are separated from the UI. PDF Editor project persistence is not implemented; `.cardprint` currently covers Mode 1 only.
 
 ## Data flow
 
@@ -258,6 +258,59 @@ auto-closes via `finish_workspace_export_close` while the other remains dirty). 
 pan, mode switches, and focus do not affect checkpoints, and undoing back to a matching
 checkpoint clears the dirty indicator.
 
+## Mode 1 project persistence (T-16)
+
+`project.py` stores UTF-8 JSON (`format: "cardprint"`, `version: 1`) with stable
+source/page IDs, `sheet_id: "a4-1"`, fixed `front`/`back` slot IDs, source paths and
+SHA-256/size fingerprints, card parameters, `Layout`, and `TextAnnotation` records.
+Source IDs and page IDs survive relink and Save As; new sources/pages receive UUIDs.
+Paths are relative to the project directory, with absolute fallback for different
+Windows drives. Source pixels, thumbnails, processed images, credentials and Undo
+history never enter JSON. Paths and annotation text may contain personal data.
+
+Validation rejects unknown fields/versions, duplicate keys/IDs, invalid references,
+nonfinite or incorrectly typed numbers, invalid quads, unsupported modes, physical
+layout/text overflow, and parameters outside existing control ranges. Physical
+size/radius/layout controls use 0.01 mm precision. Limits: 2 MiB JSON, 128 source
+files, 512 referenced pages, 256 annotations, 8192 characters per annotation, and
+4096 characters per path; existing 80 MP source/result limits also apply. The first
+schema supports only valid printable layouts, two slots and one A4 sheet. Future
+multi-page support must introduce an explicit migration rather than reinterpret v1.
+
+`load_project` reads and validates into a temporary `LoadedProject`, checks every
+fingerprint, loads only referenced thumbnails and assigned full-resolution pages,
+checks corners against actual rotated dimensions, and revalidates sources before
+returning. `ProjectSourceIssue` carries a source ID and an explicit missing/changed/
+password/invalid-password reason. The GUI offers relink, explicit reload of the
+exact observed fingerprint, or password retry/cancel, then retries construction.
+Changed/relinked projects stay dirty until explicitly saved. Read/render work runs
+on the Qt task pool and the existing spawned PDF worker; only the accepted result
+creates Qt thumbnails or replaces cards. The open action requires prior tasks to
+finish, temporarily disables editing while loading, and rejects stale completions.
+Failed/cancelled load preserves current cards, history, checkpoints and source list.
+
+Encrypted PDF references can be reauthenticated during project restoration using
+existing password-aware thumbnail and editor-page worker requests at 300 DPI.
+Passwords live in a per-path GUI session dictionary outside snapshots/JSON, support
+subsequent side assignment, and are cleared on replacement/close. Ordinary Mode 1
+PDF import/reload still requires an unencrypted copy. A4 output is a raster copy
+of the selected card and has no encryption policy; Mode 2 retains its own policy.
+
+`save_project` captures parameters and sources, validates fingerprints again before
+publication, and uses `atomic_write_file` with staged JSON validation. `OriginalGuard`
+has a separate append-only project registry, checked by ordinary exports. Its live
+`project_write_guard()` permits explicit project saves while still checking every
+protected document and alias, including documents added during a save. Project paths
+are never mixed into the source-only `original_paths` registry. Loading registers
+all referenced source paths, including original and replacement relink paths.
+
+The «Проект карточек» menu provides Open (`Ctrl+Shift+O`), Save (`Ctrl+Shift+S`), and
+Save As, disabled in Mode 2. Captured project/source checkpoints are acknowledged
+only after successful writes; subsequent edits/imports remain dirty. Once a project
+is active, PDF/PNG export cannot acknowledge unsaved project changes. Close and
+replacement offer project saving, cancellation, or explicit discard. PDF Editor
+state and its independent dirty state remain outside `.cardprint`.
+
 ## Extension points
 
 | Change | Main locations and checks |
@@ -267,11 +320,11 @@ checkpoint clears the dirty indicator.
 | New import format | imaging.py and the UI file-dialog filter → read errors, orientation, original preservation. |
 | Image processing | imaging.py → content preservation and recomputation from original; then integrate revision/cache handling. |
 | New export format | export.py → physical dimensions, resolution, white background, existing-file preservation; protect originals in the calling interface. |
-| Session persistence or Undo/Redo | Not implemented. Requires explicit state modeling; store operation parameters rather than a chain of repeatedly recompressed images. |
+| Session persistence or Undo/Redo | model.py holds memory-bounded snapshots/history; project.py persists Mode 1 parameters and source references. Migrate the versioned project schema explicitly for future slot/sheet extensions. |
 
 Tests by area: `tests/test_geometry.py`, `tests/test_model.py`, `tests/test_fonts.py`,
 `tests/test_pdf_worker.py`, `tests/test_pdf_editor.py`, `tests/test_imaging.py`,
-`tests/test_export.py`, `tests/test_ui.py`. Fixtures in `tests/conftest.py` are artificial.
+`tests/test_export.py`, `tests/test_project.py`, `tests/test_ui.py`. Fixtures in `tests/conftest.py` are artificial.
 
 ## Environment details
 

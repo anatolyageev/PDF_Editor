@@ -3648,3 +3648,299 @@ def test_pdf_editor_ui_page_reorder_delete_merge_undo_redo_and_deleted_source_pr
 
     window.close()
     qtbot.waitUntil(lambda: window._closed, timeout=10000)
+
+
+def test_card_project_save_load_restore_and_export_protection(
+    qtbot, tmp_path, synthetic_card, monkeypatch
+):
+    from cardprint.project import read_project
+
+    window, controller = _setup_front_with_controller(qtbot, tmp_path, synthetic_card)
+    warnings = []
+    monkeypatch.setattr(window, "show_error", warnings.append)
+    path = tmp_path / "work.cardprint"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(path), ""))
+    window.tabs.setCurrentIndex(1)
+    annotation = window.add_watermark_preset()
+    controller.drain()
+    before = window.current_workspace_snapshot()
+    assert window.save_card_project()
+    controller.drain()
+    assert not warnings
+    assert not window.is_cards_dirty()
+    assert window.checkpoints.project_checkpoint == before
+    assert window.original_guard.is_protected(path)
+    ids = read_project(path)["pages"]
+
+    window.gap.setValue(22)
+    controller.drain()
+    assert window.is_cards_dirty()
+    monkeypatch.setattr(window, "_confirm_project_replacement", lambda: "discard")
+    assert window.open_card_project(path)
+    controller.drain()
+    assert not warnings
+    assert window.current_layout() == before.layout
+    assert window.annotations == list(before.annotations)
+    assert window.cards["front"].points == before.cards[0][1].points
+    assert not window.history.can_undo
+    assert not window.is_cards_dirty()
+    assert window.sources.count() == 1
+    assert window._next_annotation_id() != annotation.id
+    np.testing.assert_array_equal(window.cards["front"].original, before.cards[0][1].original)
+    assert window.save_card_project()
+    controller.drain()
+    assert read_project(path)["pages"] == ids
+    with pytest.raises(PermissionError):
+        atomic_write_file(
+            path,
+            lambda p: p.write_bytes(b"PDF"),
+            overwrite=True,
+            original_guard=window.original_guard,
+        )
+    window.set_mode(MODE_PDF)
+    assert not window.project_menu.isEnabled()
+    assert not window.save_card_project()
+    window.close()
+
+
+def test_card_project_cancel_failure_and_edits_during_save(
+    qtbot, tmp_path, synthetic_card, monkeypatch
+):
+    window, controller = _setup_front_with_controller(qtbot, tmp_path, synthetic_card)
+    warnings = []
+    monkeypatch.setattr(window, "show_error", warnings.append)
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: ("", ""))
+    assert not window.save_card_project()
+    assert window.is_cards_dirty()
+    assert window.checkpoints.project_checkpoint is None
+    path = tmp_path / "work.cardprint"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(path), ""))
+    assert window.save_card_project()
+    controller.fail_at(0, "Ошибка записи")
+    assert warnings == ["Ошибка записи"]
+    assert window.checkpoints.project_checkpoint is None
+    assert not window._project_busy
+    assert window.save_card_project()
+    captured = window.current_workspace_snapshot()
+    window.gap.setValue(25)
+    controller.drain()
+    assert window.checkpoints.project_checkpoint == captured
+    assert window.is_cards_dirty()
+    # Export does not acknowledge unsaved edits to an existing project.
+    window.checkpoints.mark_exported("pdf", window.current_workspace_snapshot())
+    assert window.is_cards_dirty()
+    window.undo()
+    controller.drain()
+    assert not window.is_cards_dirty()
+    window.close()
+
+
+@pytest.mark.parametrize("failure", ["json", "missing", "cancel", "stale"])
+def test_card_project_failed_load_preserves_active_session(
+    qtbot, tmp_path, synthetic_card, monkeypatch, failure
+):
+    from cardprint.project import save_project
+
+    window, controller = _setup_front_with_controller(qtbot, tmp_path, synthetic_card)
+    warnings = []
+    monkeypatch.setattr(window, "show_error", warnings.append)
+    monkeypatch.setattr(
+        window,
+        "_confirm_project_replacement",
+        lambda: "cancel" if failure == "cancel" else "discard",
+    )
+    monkeypatch.setattr(window, "_resolve_project_issue", lambda *args: False)
+    path = tmp_path / "other.cardprint"
+    save_project(window.current_workspace_snapshot(), path)
+    before = window.current_workspace_snapshot()
+    history = window.history
+    checkpoint = window.checkpoints
+    if failure == "json":
+        path.write_text("{bad}")
+    if failure == "missing":
+        (tmp_path / "card.png").unlink()
+    started = window.open_card_project(path)
+    if failure == "stale":
+        window.gap.setValue(30)  # Deterministic simulation of a newer programmatic edit.
+        before = window.current_workspace_snapshot()
+    controller.drain()
+    assert started == (failure != "cancel")
+    assert window.current_workspace_snapshot() == before
+    assert window.history is history
+    assert window.checkpoints is checkpoint
+    assert window.project_identity is None
+    assert window.sources.count() == 1
+    assert not window._project_busy
+    assert window.centralWidget().isEnabled()
+    assert bool(warnings) == (failure == "json")
+    window.close()
+
+
+def test_card_project_relink_reload_keeps_ids_original_guards_and_dirty(
+    qtbot, tmp_path, synthetic_card, monkeypatch
+):
+    from cardprint.project import save_project
+
+    window, controller = _setup_front_with_controller(qtbot, tmp_path, synthetic_card)
+    warnings = []
+    monkeypatch.setattr(window, "show_error", warnings.append)
+    monkeypatch.setattr(window, "_confirm_project_replacement", lambda: "discard")
+    path = tmp_path / "work.cardprint"
+    identity = save_project(window.current_workspace_snapshot(), path)
+    original = tmp_path / "card.png"
+    moved = tmp_path / "moved.png"
+    original.rename(moved)
+    seen = []
+
+    def resolve(issue, relinks, accepted, passwords):
+        seen.append(issue.reason)
+        if issue.reason == "missing":
+            relinks[issue.source_id] = moved
+        else:
+            accepted[issue.source_id] = issue.fingerprint
+        return True
+
+    monkeypatch.setattr(window, "_resolve_project_issue", resolve)
+    assert window.open_card_project(path)
+    controller.drain()
+    assert not warnings
+    assert seen == ["missing"]
+    assert window.project_identity.data["pages"] == identity.data["pages"]
+    assert window.cards["front"].source.path == moved
+    assert {original, moved} <= window.original_paths
+    assert window.is_cards_dirty()
+    assert window.save_card_project()
+    controller.drain()
+    assert not window.is_cards_dirty()
+    window.remove_side()
+    window.remove_source()
+    controller.drain()
+    assert window.original_guard.is_protected(moved)
+    assert window.is_cards_dirty()
+    window.close()
+
+
+def test_card_project_save_before_replace_and_close(qtbot, tmp_path, synthetic_card, monkeypatch):
+    from cardprint.model import WorkspaceSnapshot
+    from cardprint.project import save_project
+
+    window, controller = _setup_front_with_controller(qtbot, tmp_path, synthetic_card)
+    warnings = []
+    monkeypatch.setattr(window, "show_error", warnings.append)
+    target = tmp_path / "saved.cardprint"
+    other = tmp_path / "empty.cardprint"
+    save_project(WorkspaceSnapshot(), other)
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(target), ""))
+    monkeypatch.setattr(window, "_confirm_project_replacement", lambda: "save")
+    assert window.open_card_project(other)
+    controller.drain()
+    QApplication.processEvents()
+    controller.drain()
+    assert target.exists()
+    assert window.project_identity.path == other
+    assert not window.cards
+    assert not warnings
+    window.gap.setValue(18)
+    controller.drain()
+    monkeypatch.setattr(window, "_prompt_unsaved_changes", lambda **kw: "save_project")
+    window.set_mode(MODE_PDF)
+    window.close()
+    assert not window._closed
+    controller.drain()
+    QApplication.processEvents()
+    assert window._closed
+
+
+def test_card_project_imported_source_changes_stay_dirty_after_save(
+    qtbot, tmp_path, synthetic_card, monkeypatch
+):
+    window, controller = _setup_front_with_controller(qtbot, tmp_path, synthetic_card)
+    path = tmp_path / "work.cardprint"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(path), ""))
+    assert window.save_card_project()
+    extra = tmp_path / "extra.png"
+    synthetic_card.save(extra)
+    window.import_paths([extra])
+    controller.drain()
+    assert window.is_cards_dirty()
+    window.close()
+
+
+def test_card_project_password_retry_cancel_and_reassignment(qtbot, tmp_path, monkeypatch):
+    from cardprint.geometry import CardSize
+    from cardprint.imaging import discover, load_source
+    from cardprint.model import CardSnapshot, WorkspaceSnapshot
+    from cardprint.project import save_project
+
+    pdf = tmp_path / "plain.pdf"
+    with pymupdf.open() as doc:
+        doc.new_page(width=100, height=100)
+        doc.save(pdf)
+    source = discover(pdf)[0]
+    array = load_source(source)
+    snapshot = WorkspaceSnapshot(
+        (
+            (
+                "front",
+                CardSnapshot(
+                    source, array, full_quad(array.shape[1], array.shape[0]), 0, 0, CardSize()
+                ),
+            ),
+        )
+    )
+    project_path = tmp_path / "encrypted.cardprint"
+    save_project(snapshot, project_path)
+    encrypted = tmp_path / "encrypted.pdf"
+    with pymupdf.open(pdf) as doc:
+        doc.save(
+            encrypted,
+            encryption=pymupdf.PDF_ENCRYPT_AES_256,
+            user_pw="test-secret",
+            owner_pw="owner-secret",
+        )
+    window = MainWindow()
+    qtbot.addWidget(window)
+    controller = ManualTaskController(window)
+    errors, reasons = [], []
+    monkeypatch.setattr(window, "show_error", errors.append)
+
+    def resolve(issue, relinks, accepted, passwords):
+        reasons.append(issue.reason)
+        if issue.reason == "changed":
+            accepted[issue.source_id] = issue.fingerprint
+        elif issue.reason == "password":
+            passwords[issue.source_id] = "incorrect"
+        elif issue.reason == "invalid_password":
+            passwords[issue.source_id] = "test-secret"
+        return True
+
+    # Replace the referenced file with an encrypted version; approval is explicit.
+    pdf.write_bytes(encrypted.read_bytes())
+    monkeypatch.setattr(window, "_resolve_project_issue", resolve)
+    assert window.open_card_project(project_path)
+    controller.drain()
+    assert reasons == ["changed", "password", "invalid_password"]
+    assert not errors
+    assert window._project_credentials[pdf] == "test-secret"
+    assert window.is_cards_dirty()
+    assert window.save_card_project()
+    controller.drain()
+    assert "test-secret" not in project_path.read_text()
+    assert not window.is_cards_dirty()
+    # Loaded credentials also support subsequently assigning the same PDF page.
+    window.assign_selected("back")
+    qtbot.waitUntil(lambda: bool(controller.pending), timeout=10000)
+    controller.drain()  # Validation dispatches the real worker request.
+    qtbot.waitUntil(lambda: bool(controller.pending), timeout=10000)
+    controller.drain()
+    assert "back" in window.cards
+    assert not errors
+    before = window.current_workspace_snapshot()
+    monkeypatch.setattr(window, "_confirm_project_replacement", lambda: "discard")
+    monkeypatch.setattr(window, "_resolve_project_issue", lambda *args: False)
+    qtbot.waitUntil(lambda: not window.tasks, timeout=10000)
+    assert window.open_card_project(project_path)
+    controller.drain()
+    assert window.current_workspace_snapshot() == before
+    window.close()
+    assert not window._project_credentials

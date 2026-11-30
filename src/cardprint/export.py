@@ -102,6 +102,17 @@ class OriginalGuard:
         self._norm_paths: set[str] = set()
         self._file_ids: set[tuple[int, int]] = set()
         self._fingerprints: dict[Path, SourceFingerprint] = {}
+        self._projects: OriginalGuard | None = None
+
+    def register_project(self, path: str | Path) -> None:
+        """Protect project outputs without granting permission to overwrite sources."""
+        with self._lock:
+            if self._projects is None:
+                self._projects = OriginalGuard()
+            self._projects.register(path)
+
+    def project_write_guard(self) -> "OriginalGuard":
+        return _ProjectWriteGuard(self)
 
     def register(self, path: str | Path, *, fingerprint: SourceFingerprint | None = None) -> Path:
         raw = Path(os.path.abspath(path))
@@ -131,7 +142,7 @@ class OriginalGuard:
         with self._lock:
             self._fingerprints[resolved] = fingerprint
 
-    def is_protected(self, target: str | Path) -> bool:
+    def is_protected(self, target: str | Path, *, include_projects: bool = True) -> bool:
         raw = Path(os.path.abspath(target))
         resolved = Path(target).resolve()
         candidates = {raw, resolved}
@@ -141,6 +152,12 @@ class OriginalGuard:
             except OSError:
                 pass
         with self._lock:
+            if (
+                include_projects
+                and self._projects is not None
+                and self._projects.is_protected(target)
+            ):
+                return True
             for candidate in candidates:
                 if candidate in self._raw_paths or candidate in self._paths:
                     return True
@@ -184,6 +201,16 @@ class OriginalGuard:
     def snapshot_paths(self) -> frozenset[Path]:
         with self._lock:
             return frozenset(self._paths)
+
+
+class _ProjectWriteGuard(OriginalGuard):
+    """Live view retaining source checks at staging and publication (no copied registry)."""
+
+    def __init__(self, parent: OriginalGuard):
+        self.parent = parent
+
+    def is_protected(self, target, *, include_projects=True):
+        return self.parent.is_protected(target, include_projects=False)
 
 
 _DEFAULT_GUARD_LOCK = threading.Lock()

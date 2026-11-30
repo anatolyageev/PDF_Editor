@@ -116,6 +116,7 @@ from ..pdf_worker import (
     ThumbnailBatchRequest,
     ThumbnailBatchResult,
 )
+from ..project import ProjectSourceIssue, load_project, save_project
 from .editor import CORNER_LABELS, ImageView, SheetView, pixmap, to_qimage
 from .icons import render_svg_icon
 from .tasks import PdfTaskBridge, Task, dispatch_pdf_request
@@ -646,6 +647,12 @@ class MainWindow(QMainWindow):
         self._date_provider = date.today
         self.history = UndoStack(WorkspaceSnapshot((), Layout()))
         self.checkpoints = WorkspaceCheckpoints(self.history.current)
+        self.project_identity = None
+        self._project_source_checkpoint = frozenset()
+        self._project_links_changed = False
+        self._project_busy = False
+        self._project_loading = False
+        self._project_credentials: dict[Path, str] = {}
         self.load_generation = {"front": 0, "back": 0}
         self.inspector_request_id = {"front": 0, "back": 0}
         self.inspectors: list[InspectorDialog] = []
@@ -689,6 +696,15 @@ class MainWindow(QMainWindow):
         self.preview.clear_sheet()
 
     def _build_ui(self):
+        self.project_menu = self.menuBar().addMenu("Проект карточек")
+        self.project_open_action = self.project_menu.addAction("Открыть проект…")
+        self.project_open_action.setShortcut(QKeySequence("Ctrl+Shift+O"))
+        self.project_open_action.triggered.connect(lambda: self.open_card_project())
+        self.project_save_action = self.project_menu.addAction("Сохранить проект")
+        self.project_save_action.setShortcut(QKeySequence("Ctrl+Shift+S"))
+        self.project_save_action.triggered.connect(lambda: self.save_card_project())
+        self.project_save_as_action = self.project_menu.addAction("Сохранить проект как…")
+        self.project_save_as_action.triggered.connect(lambda: self.save_card_project(save_as=True))
         root = QWidget()
         self.setCentralWidget(root)
         outer = QVBoxLayout(root)
@@ -1353,6 +1369,7 @@ class MainWindow(QMainWindow):
             self.pdf_workspace.redo()
 
     def _sync_toolbar_for_active_mode(self) -> None:
+        self.project_menu.setEnabled(self.active_mode == MODE_CARDS and not self._project_busy)
         if not hasattr(self, "add_button"):
             return
         if self.active_mode == MODE_CARDS:
@@ -1717,6 +1734,7 @@ class MainWindow(QMainWindow):
             added += 1
         if self.sources.currentRow() < 0 and self.sources.count():
             self.sources.setCurrentRow(0)
+        self._sync_dirty_ui()
         return added
 
     def import_paths(self, paths):
@@ -1956,6 +1974,23 @@ class MainWindow(QMainWindow):
         self._load_source_for_side(side, source)
         return True
 
+    def _card_page_request(self, source: Source, token: int):
+        from ..pdf_worker import RenderEditorPageRequest
+
+        password = self._project_credentials.get(source.path.resolve())
+        if password is not None:
+            return RenderEditorPageRequest(
+                str(source.path),
+                source.page,
+                scale=PDF_DPI / 72,
+                password=password,
+                session_id=self.session_id,
+                revision=token,
+            )
+        return RenderPageRequest(
+            str(source.path), source.page, dpi=PDF_DPI, session_id=self.session_id, revision=token
+        )
+
     def _load_source_for_side(self, side: str, source: Source):
         if self.draft_side == side:
             self._clear_draft()
@@ -2036,13 +2071,7 @@ class MainWindow(QMainWindow):
                 if self._closing or self._closed or token != self.load_generation[side]:
                     return
                 self.submit_pdf(
-                    RenderPageRequest(
-                        str(source.path),
-                        source.page,
-                        dpi=PDF_DPI,
-                        session_id=self.session_id,
-                        revision=token,
-                    ),
+                    self._card_page_request(source, token),
                     on_pdf_rendered,
                     fail_load,
                     coalesce_key=("load_side", side),
@@ -2069,6 +2098,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(
                 "Миниатюра убрана. Назначенные стороны и исходный файл сохранены."
             )
+            self._sync_dirty_ui()
 
     def remove_side(self, side: str | None = None):
         target_side = self.active_side if side is None else side
@@ -2639,6 +2669,8 @@ class MainWindow(QMainWindow):
 
     def _next_annotation_id(self) -> str:
         self._annotation_id_seq += 1
+        while any(a.id == f"ann-{self._annotation_id_seq}" for a in self.annotations):
+            self._annotation_id_seq += 1
         return f"ann-{self._annotation_id_seq}"
 
     def _find_annotation_index(self, ann_id: str | None) -> int:
@@ -3202,6 +3234,8 @@ class MainWindow(QMainWindow):
         return bool(self.sheet is not None and not self.is_drafting() and not self.pending_loads)
 
     def is_cards_dirty(self) -> bool:
+        if self.project_identity is not None:
+            return self._project_contents_dirty()
         return self.checkpoints.needs_close_confirmation(self.current_workspace_snapshot())
 
     def is_pdf_workspace_dirty(self) -> bool:
@@ -3209,6 +3243,252 @@ class MainWindow(QMainWindow):
 
     def has_unsaved_changes(self) -> bool:
         return self.is_cards_dirty() or self.is_pdf_workspace_dirty()
+
+    def _project_source_key(self, sources=None, snapshot=None):
+        sources = self._project_sources() if sources is None else sources
+        snapshot = self.current_workspace_snapshot() if snapshot is None else snapshot
+        return frozenset(
+            (str(s.path.resolve()), s.page, s.fingerprint.sha256 if s.fingerprint else None)
+            for s in (*sources, *(card.source for _, card in snapshot.cards))
+        )
+
+    def _project_contents_dirty(self):
+        return (
+            self._project_links_changed
+            or self.checkpoints.is_project_dirty(self.current_workspace_snapshot())
+            or self._project_source_key() != self._project_source_checkpoint
+        )
+
+    def _project_sources(self) -> tuple[Source, ...]:
+        return tuple(
+            self.sources.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.sources.count())
+        )
+
+    def _set_project_busy(self, busy: bool, *, loading: bool = False) -> None:
+        self._project_busy = busy
+        self._project_loading = busy and loading
+        self.centralWidget().setEnabled(not self._project_loading)
+        self.project_menu.setEnabled(self.active_mode == MODE_CARDS and not busy)
+
+    def save_card_project(self, *, save_as=False, on_success=None) -> bool:
+        if self.active_mode != MODE_CARDS or self._project_busy or self._closing or self._closed:
+            return False
+        self._flush_text_history()
+        if self.is_drafting() or self.pending_loads or self._text_draft_error:
+            self.show_error(
+                "Завершите текущую правку и дождитесь загрузки сторон перед сохранением проекта."
+            )
+            return False
+        snapshot = self.current_workspace_snapshot()
+        sources = self._project_sources()
+        identity = self.project_identity
+        if identity is not None and not save_as:
+            target, overwrite = identity.path, True
+        else:
+            selection = self.select_and_guard_save_target(
+                title="Сохранить проект карточек",
+                default_name="Документы.cardprint",
+                file_filter="Проект CardPrint (*.cardprint)",
+                suffix=".cardprint",
+                project_save=True,
+            )
+            if selection is None:
+                return False
+            target, overwrite = selection
+        self._set_project_busy(True)
+
+        def done(saved_identity):
+            self._set_project_busy(False)
+            if self._closing or self._closed:
+                return
+            self.project_identity = saved_identity
+            self.checkpoints.mark_project_saved(snapshot)
+            self._project_source_checkpoint = self._project_source_key(sources, snapshot)
+            self._project_links_changed = False
+            self._sync_dirty_ui()
+            self.statusBar().showMessage(f"Проект сохранён: {target.name}")
+            if on_success is not None and self.current_workspace_snapshot() == snapshot:
+                QTimer.singleShot(0, on_success)
+
+        def failed(message):
+            self._set_project_busy(False)
+            if not (self._closing or self._closed):
+                self.show_error(message)
+
+        self.submit(
+            lambda: save_project(
+                snapshot,
+                target,
+                sources=sources,
+                identity=identity,
+                overwrite=overwrite,
+                original_guard=self.original_guard,
+            ),
+            done,
+            failed,
+        )
+        return True
+
+    def _confirm_project_replacement(self) -> str:
+        box = QMessageBox(self)
+        box.setWindowTitle("Открыть другой проект?")
+        box.setText("Текущие правки карточек не сохранены в проекте. Сохранить их перед открытием?")
+        save = box.addButton("Сохранить проект", QMessageBox.ButtonRole.AcceptRole)
+        discard = box.addButton("Открыть без сохранения", QMessageBox.ButtonRole.DestructiveRole)
+        cancel = box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(save)
+        box.setEscapeButton(cancel)
+        box.exec()
+        return (
+            "save"
+            if box.clickedButton() is save
+            else "discard"
+            if box.clickedButton() is discard
+            else "cancel"
+        )
+
+    def _resolve_project_issue(self, issue, relinks, accepted, passwords) -> bool:
+        if issue.reason in ("password", "invalid_password"):
+            from .pdf_view import PdfPasswordDialog
+
+            dialog = PdfPasswordDialog(
+                self,
+                filename=issue.path.name,
+                reason="Для восстановления проекта нужен пароль исходного PDF.",
+                error_text=str(issue) if issue.reason == "invalid_password" else "",
+            )
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return False
+            passwords[issue.source_id] = dialog.password()
+            return True
+        box = QMessageBox(self)
+        box.setWindowTitle("Исходник проекта недоступен или изменён")
+        box.setText(str(issue))
+        reload_button = (
+            box.addButton("Перезагрузить изменённый файл", QMessageBox.ButtonRole.AcceptRole)
+            if issue.reason == "changed"
+            else None
+        )
+        relink = box.addButton("Выбрать исходник…", QMessageBox.ButtonRole.ActionRole)
+        cancel = box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        if reload_button is not None and box.clickedButton() is reload_button:
+            accepted[issue.source_id] = issue.fingerprint
+            return True
+        if box.clickedButton() is relink:
+            selected, _ = QFileDialog.getOpenFileName(
+                self, "Укажите исходный документ", "", "Документы (*.pdf *.png *.jpg *.jpeg)"
+            )
+            if selected:
+                relinks[issue.source_id] = Path(selected)
+                accepted.pop(issue.source_id, None)
+                passwords.pop(issue.source_id, None)
+                return True
+        return False
+
+    def open_card_project(self, path=None) -> bool:
+        if self.active_mode != MODE_CARDS or self._project_busy or self._closing or self._closed:
+            return False
+        if self.tasks or self.pending_loads:
+            self.statusBar().showMessage(
+                "Дождитесь завершения фоновых операций перед открытием проекта."
+            )
+            return False
+        self._flush_text_history()
+        if path is None:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "Открыть проект карточек", "", "Проект CardPrint (*.cardprint)"
+            )
+        if not path:
+            return False
+        if self._project_contents_dirty() or self.is_drafting():
+            choice = self._confirm_project_replacement()
+            if choice == "cancel":
+                return False
+            if choice == "save":
+                return self.save_card_project(on_success=lambda: self.open_card_project(path))
+        captured = self.current_workspace_snapshot()
+        captured_sources = self._project_sources()
+        self._set_project_busy(True, loading=True)
+        relinks, accepted, passwords = {}, {}, {}
+        self.statusBar().showMessage("Проверка проекта и загрузка исходников…")
+
+        def fresh():
+            return (
+                not (self._closing or self._closed)
+                and self.current_workspace_snapshot() == captured
+                and self._project_sources() == captured_sources
+            )
+
+        def failed(message):
+            passwords.clear()
+            self._set_project_busy(False)
+            if fresh():
+                self.show_error(message)
+
+        def work():
+            try:
+                # The shared guard is updated only after a fresh result is accepted.
+                return load_project(
+                    path,
+                    relinks=relinks,
+                    accepted_changes=accepted,
+                    passwords=passwords,
+                    worker=self.pdf_worker,
+                    original_guard=OriginalGuard(),
+                )
+            except ProjectSourceIssue as issue:
+                return issue
+
+        def done(result):
+            if not fresh():
+                passwords.clear()
+                self._set_project_busy(False)
+                return
+            if isinstance(result, ProjectSourceIssue):
+                if self._resolve_project_issue(result, relinks, accepted, passwords):
+                    self.submit(work, done, failed)
+                else:
+                    passwords.clear()
+                    self._set_project_busy(False)
+                return
+            self._project_credentials = {
+                (result.identity.path.parent / source["path"]).resolve(): passwords[source["id"]]
+                for source in result.identity.data["sources"]
+                if source["id"] in passwords
+            }
+            passwords.clear()
+            self.import_generation += 1
+            self._save_generation += 1
+            self._reload_generation.clear()
+            self.sources.clear()
+            self._source_registry.clear()
+            self.original_paths.update(result.original_paths)
+            self.original_guard.register_many(result.original_paths)
+            self.original_guard.register_project(result.identity.path)
+            self._append_sources(list(result.sources))
+            self.project_identity = result.identity
+            self.history = UndoStack(result.snapshot)
+            self.checkpoints = WorkspaceCheckpoints()
+            self.checkpoints.mark_project_saved(result.snapshot)
+            self._project_source_checkpoint = self._project_source_key(
+                result.sources, result.snapshot
+            )
+            self._project_links_changed = result.modified
+            self.export_path = None
+            self.last_exported_revisions.clear()
+            self.open_button.hide()
+            self.export_message.setText(PRINT_HINT)
+            self._needs_contour_review.clear()
+            self._set_project_busy(False)
+            self._restore_snapshot(
+                result.snapshot, "Проект открыт. Исходные документы не изменены."
+            )
+
+        self.submit(work, done, failed)
+        return True
 
     def register_original(self, path: Path) -> None:
         resolved = Path(path).resolve()
@@ -3223,6 +3503,7 @@ class MainWindow(QMainWindow):
         file_filter: str,
         suffix: str,
         extra_protected_paths: Iterable[Path] = (),
+        project_save: bool = False,
     ) -> tuple[Path, bool] | None:
         path, _ = QFileDialog.getSaveFileName(
             self,
@@ -3240,7 +3521,10 @@ class MainWindow(QMainWindow):
         self.original_guard.register_many(self.original_paths)
         self.original_guard.register_many(extra_protected_paths)
         try:
-            self.original_guard.assert_not_protected(target)
+            guard = (
+                self.original_guard.project_write_guard() if project_save else self.original_guard
+            )
+            guard.assert_not_protected(target)
         except OriginalOverwriteError as exc:
             self.show_error(str(exc))
             return None
@@ -3291,7 +3575,7 @@ class MainWindow(QMainWindow):
     def _build_unsaved_dialog(self, *, can_export: bool):
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Question)
-        box.setWindowTitle("Есть неэкспортированные изменения")
+        box.setWindowTitle("Есть несохранённые изменения")
         cards_dirty = self.is_cards_dirty()
         pdf_dirty = self.is_pdf_workspace_dirty()
         if cards_dirty and pdf_dirty:
@@ -3303,12 +3587,23 @@ class MainWindow(QMainWindow):
             box.setText("Изменения в режиме «Редактор PDF» ещё не сохранены в новый PDF.")
             box.setInformativeText("При закрытии окна несохранённые изменения будут потеряны.")
         else:
-            box.setText("Текущие правки ещё не экспортированы в PDF или PNG.")
+            box.setText(
+                "Текущие правки ещё не сохранены в проекте."
+                if self.project_identity is not None
+                else "Текущие правки ещё не экспортированы в PDF или PNG."
+            )
             box.setInformativeText("При закрытии окна неэкспортированные изменения будут потеряны.")
         discard_btn = box.addButton("Выйти без сохранения", QMessageBox.ButtonRole.DestructiveRole)
         export_btn = (
-            box.addButton("Сохранить PDF", QMessageBox.ButtonRole.AcceptRole)
-            if can_export
+            box.addButton(
+                "Сохранить проект"
+                if self.project_identity is not None
+                and cards_dirty
+                and not (self.active_mode == MODE_PDF and pdf_dirty)
+                else "Сохранить PDF",
+                QMessageBox.ButtonRole.AcceptRole,
+            )
+            if can_export or (self.project_identity is not None and cards_dirty)
             else None
         )
         cancel_btn = box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
@@ -3325,7 +3620,7 @@ class MainWindow(QMainWindow):
         if clicked is discard_btn:
             return "discard"
         if export_btn is not None and clicked is export_btn:
-            return "export_pdf"
+            return "save_project" if export_btn.text() == "Сохранить проект" else "export_pdf"
         return "cancel"
 
     def save(self, kind, *, close_on_success: bool = False) -> bool:
@@ -3476,6 +3771,13 @@ class MainWindow(QMainWindow):
                 if choice == "cancel":
                     event.ignore()
                     return
+                if choice == "save_project":
+                    self.set_mode(MODE_CARDS)
+                    self.save_card_project(
+                        on_success=lambda: self.close() if not self.has_unsaved_changes() else None
+                    )
+                    event.ignore()
+                    return
                 if choice == "export_pdf":
                     if export_pdf_mode:
                         self.pdf_workspace.save_document(close_on_success=True)
@@ -3497,6 +3799,7 @@ class MainWindow(QMainWindow):
                 event.ignore()
             else:
                 self._closed = True
+                self._project_credentials.clear()
                 for dialog in list(self.inspectors):
                     dialog.close()
                 self.inspectors.clear()
