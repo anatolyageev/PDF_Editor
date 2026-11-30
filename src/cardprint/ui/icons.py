@@ -193,6 +193,33 @@ ICONS: dict[str, str] = {
         '<line x1="6" y1="16" x2="18" y2="8" stroke-dasharray="2.5 2"/>'
         "</svg>"
     ),
+    "whiteout": (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
+        'stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">'
+        '<rect x="3" y="6" width="18" height="12" rx="2"/>'
+        '<line x1="7" y1="12" x2="17" y2="12" stroke-dasharray="3 2"/>'
+        "</svg>"
+    ),
+    "stamp": (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
+        'stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">'
+        '<polyline points="20 6 9 17 4 12"/>'
+        "</svg>"
+    ),
+    "signature": (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
+        'stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">'
+        '<path d="M3 17c2-4 4-8 6-8s1 6 3 6 3-5 5-5 1.5 4 4 4"/>'
+        '<line x1="3" y1="20" x2="21" y2="20"/>'
+        "</svg>"
+    ),
+    "image_signature": (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
+        'stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">'
+        '<rect x="3" y="4" width="18" height="16" rx="2"/>'
+        '<path d="M6 15c1.5-2.5 3-4.5 4.5-4.5s1 3.5 2.5 3.5 2-2.5 5-2.5"/>'
+        "</svg>"
+    ),
 }
 
 

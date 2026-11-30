@@ -15,6 +15,7 @@ import multiprocessing
 import os
 import threading
 from dataclasses import dataclass, replace
+from io import BytesIO
 from math import isfinite
 from pathlib import Path
 from typing import Any, Callable
@@ -240,11 +241,67 @@ class TextOverlayInstruction:
 
 
 @dataclass(frozen=True)
+class WhiteoutOverlayInstruction:
+    page_index: int
+    x_pt: float
+    y_pt: float
+    width_pt: float
+    height_pt: float
+    color_rgb: tuple[float, float, float] = (1.0, 1.0, 1.0)
+
+
+@dataclass(frozen=True)
+class StampOverlayInstruction:
+    page_index: int
+    x_pt: float
+    y_pt: float
+    width_pt: float
+    height_pt: float
+    label: str
+    font_family: str
+    size_pt: float
+    color_rgb: tuple[float, float, float]
+    rotation_deg: int = 0
+    opacity: float = 1.0
+
+
+@dataclass(frozen=True)
+class InkOverlayInstruction:
+    page_index: int
+    strokes_pt: tuple[tuple[tuple[float, float], ...], ...]
+    stroke_width_pt: float
+    color_rgb: tuple[float, float, float]
+    opacity: float = 1.0
+
+
+@dataclass(frozen=True)
+class ImageOverlayInstruction:
+    page_index: int
+    x_pt: float
+    y_pt: float
+    width_pt: float
+    height_pt: float
+    png_bytes: bytes
+    rotation_deg: int = 0
+    opacity: float = 1.0
+
+
+PdfOverlayInstruction = (
+    TextOverlayInstruction
+    | WhiteoutOverlayInstruction
+    | StampOverlayInstruction
+    | InkOverlayInstruction
+    | ImageOverlayInstruction
+)
+
+
+@dataclass(frozen=True)
 class ExportEditedPdfRequest:
     source_path: str
     output_path: str
     page_rotations: tuple[tuple[int, int], ...] = ()
     text_overlays: tuple[TextOverlayInstruction, ...] = ()
+    overlays: tuple[PdfOverlayInstruction, ...] = ()
     subset_fonts: bool = True
     request_id: int = 0
     session_id: int = 0
@@ -470,6 +527,11 @@ def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
 
         inserted_fonts: dict[tuple[int, str], str] = {}
         expected_tokens_by_page: dict[int, list[str]] = {}
+        pages_with_drawings: set[int] = set()
+        pages_with_images: set[int] = set()
+        has_font_overlays = False
+
+        instructions: tuple[PdfOverlayInstruction, ...] = req.overlays + req.text_overlays
 
         with _open_pdf_in_worker(pymupdf_mod, req.source_path) as doc:
             caps = _inspect_capabilities(pymupdf_mod, doc)
@@ -484,51 +546,249 @@ def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
                     page = doc[page_idx]
                     page.set_rotation((int(page.rotation) + extra * 90) % 360)
 
-            for ov in req.text_overlays:
-                if not (0 <= ov.page_index < doc.page_count):
+            instructions_by_page: dict[int, list[PdfOverlayInstruction]] = {}
+            for inst in instructions:
+                if not (0 <= inst.page_index < doc.page_count):
                     raise ValueError("Указанная страница PDF отсутствует.")
-                vals = (ov.x_pt, ov.y_pt, ov.width_pt, ov.height_pt, ov.font_size_pt, ov.opacity)
-                if any(not isfinite(v) for v in vals) or ov.width_pt <= 0 or ov.height_pt <= 0:
-                    raise ValueError("Текстовый блок содержит некорректные размеры или координаты.")
-                if ov.font_size_pt <= 0 or not (0.0 < ov.opacity <= 1.0):
-                    raise ValueError("Некорректный размер или прозрачность шрифта.")
-                validate_text_glyphs(ov.text, ov.font_family)
+                instructions_by_page.setdefault(inst.page_index, []).append(inst)
 
-                page = doc[ov.page_index]
-                font_key = inserted_fonts.get((ov.page_index, ov.font_family))
+            def _ensure_font(page: Any, page_idx: int, font_family: str) -> str:
+                key = (page_idx, font_family)
+                font_key = inserted_fonts.get(key)
                 if font_key is None:
-                    font_key = f"cp_{ov.font_family}"
-                    page.insert_font(fontname=font_key, fontbuffer=get_font_bytes(ov.font_family))
-                    inserted_fonts[(ov.page_index, ov.font_family)] = font_key
+                    font_key = f"cp_{font_family}"
+                    page.insert_font(fontname=font_key, fontbuffer=get_font_bytes(font_family))
+                    inserted_fonts[key] = font_key
+                return font_key
 
-                rect = pymupdf_mod.Rect(
-                    float(ov.x_pt),
-                    float(ov.y_pt),
-                    float(ov.x_pt) + float(ov.width_pt),
-                    float(ov.y_pt) + float(ov.height_pt),
-                )
-                rc = page.insert_textbox(
-                    rect,
-                    ov.text,
-                    fontname=font_key,
-                    fontsize=float(ov.font_size_pt),
-                    color=ov.color_rgb,
-                    align=int(ov.align),
-                    rotate=int(ov.rotation_deg) % 360,
-                    fill_opacity=float(ov.opacity),
-                    stroke_opacity=float(ov.opacity),
-                    overlay=True,
-                )
-                if not isfinite(rc) or rc < 0:
-                    raise ValueError(
-                        f"Текст не помещается в выбранную область на странице {ov.page_index + 1}. "
-                        "Увеличьте рамку или уменьшите размер шрифта."
-                    )
-                tokens = " ".join(ov.text.split()).split()
-                if tokens:
-                    expected_tokens_by_page.setdefault(ov.page_index, []).extend(tokens)
+            for page_idx, page_instructions in instructions_by_page.items():
+                page = doc[page_idx]
+                saved_rot = int(page.rotation) % 360
+                if saved_rot:
+                    page.set_rotation(0)
+                try:
+                    for inst in page_instructions:
+                        if isinstance(inst, WhiteoutOverlayInstruction):
+                            vals = (inst.x_pt, inst.y_pt, inst.width_pt, inst.height_pt)
+                            if (
+                                any(not isfinite(v) for v in vals)
+                                or inst.width_pt <= 0
+                                or inst.height_pt <= 0
+                            ):
+                                raise ValueError(
+                                    "Область замазки содержит некорректные координаты или размеры."
+                                )
+                            sh = page.new_shape()
+                            sh.draw_rect(
+                                pymupdf_mod.Rect(
+                                    float(inst.x_pt),
+                                    float(inst.y_pt),
+                                    float(inst.x_pt) + float(inst.width_pt),
+                                    float(inst.y_pt) + float(inst.height_pt),
+                                )
+                            )
+                            sh.finish(fill=inst.color_rgb, color=None, fill_opacity=1.0)
+                            sh.commit(overlay=True)
+                            pages_with_drawings.add(page_idx)
+                        elif isinstance(inst, TextOverlayInstruction):
+                            vals = (
+                                inst.x_pt,
+                                inst.y_pt,
+                                inst.width_pt,
+                                inst.height_pt,
+                                inst.font_size_pt,
+                                inst.opacity,
+                            )
+                            if (
+                                any(not isfinite(v) for v in vals)
+                                or inst.width_pt <= 0
+                                or inst.height_pt <= 0
+                            ):
+                                raise ValueError(
+                                    "Текстовый блок содержит некорректные размеры или координаты."
+                                )
+                            if inst.font_size_pt <= 0 or not (0.0 < inst.opacity <= 1.0):
+                                raise ValueError("Некорректный размер или прозрачность шрифта.")
+                            validate_text_glyphs(inst.text, inst.font_family)
+                            font_key = _ensure_font(page, page_idx, inst.font_family)
+                            rect = pymupdf_mod.Rect(
+                                float(inst.x_pt),
+                                float(inst.y_pt),
+                                float(inst.x_pt) + float(inst.width_pt),
+                                float(inst.y_pt) + float(inst.height_pt),
+                            )
+                            rc = page.insert_textbox(
+                                rect,
+                                inst.text,
+                                fontname=font_key,
+                                fontsize=float(inst.font_size_pt),
+                                color=inst.color_rgb,
+                                align=int(inst.align),
+                                rotate=int(inst.rotation_deg) % 360,
+                                fill_opacity=float(inst.opacity),
+                                stroke_opacity=float(inst.opacity),
+                                overlay=True,
+                            )
+                            if not isfinite(rc) or rc < 0:
+                                raise ValueError(
+                                    f"Текст не помещается в выбранную область на странице {page_idx + 1}. "
+                                    "Увеличьте рамку или уменьшите размер шрифта."
+                                )
+                            has_font_overlays = True
+                            tokens = " ".join(inst.text.split()).split()
+                            if tokens:
+                                expected_tokens_by_page.setdefault(page_idx, []).extend(tokens)
+                        elif isinstance(inst, StampOverlayInstruction):
+                            vals = (
+                                inst.x_pt,
+                                inst.y_pt,
+                                inst.width_pt,
+                                inst.height_pt,
+                                inst.size_pt,
+                                inst.opacity,
+                            )
+                            if (
+                                any(not isfinite(v) for v in vals)
+                                or inst.width_pt <= 0
+                                or inst.height_pt <= 0
+                            ):
+                                raise ValueError(
+                                    "Штамп содержит некорректные размеры или координаты."
+                                )
+                            if inst.size_pt <= 0 or not (0.0 < inst.opacity <= 1.0):
+                                raise ValueError("Некорректный размер или прозрачность штампа.")
+                            validate_text_glyphs(inst.label, inst.font_family)
+                            font_key = _ensure_font(page, page_idx, inst.font_family)
+                            rect = pymupdf_mod.Rect(
+                                float(inst.x_pt),
+                                float(inst.y_pt),
+                                float(inst.x_pt) + float(inst.width_pt),
+                                float(inst.y_pt) + float(inst.height_pt),
+                            )
+                            rc = page.insert_textbox(
+                                rect,
+                                inst.label,
+                                fontname=font_key,
+                                fontsize=float(inst.size_pt),
+                                color=inst.color_rgb,
+                                align=1,
+                                rotate=int(inst.rotation_deg) % 360,
+                                fill_opacity=float(inst.opacity),
+                                stroke_opacity=float(inst.opacity),
+                                overlay=True,
+                            )
+                            if not isfinite(rc) or rc < 0:
+                                raise ValueError(
+                                    f"Штамп «{inst.label}» не помещается в выбранную область на странице {page_idx + 1}. "
+                                    "Увеличьте рамку или уменьшите размер штампа."
+                                )
+                            has_font_overlays = True
+                            tokens = " ".join(inst.label.split()).split()
+                            if tokens:
+                                expected_tokens_by_page.setdefault(page_idx, []).extend(tokens)
+                        elif isinstance(inst, InkOverlayInstruction):
+                            if (
+                                not isfinite(inst.stroke_width_pt)
+                                or inst.stroke_width_pt <= 0
+                                or not isfinite(inst.opacity)
+                                or not (0.0 < inst.opacity <= 1.0)
+                            ):
+                                raise ValueError(
+                                    "Некорректная толщина линии или прозрачность подписи."
+                                )
+                            if not inst.strokes_pt:
+                                raise ValueError("Подпись не содержит штрихов.")
+                            for stroke in inst.strokes_pt:
+                                if not stroke:
+                                    raise ValueError("Штрих подписи не может быть пустым.")
+                                if any(
+                                    not isfinite(float(pt[0])) or not isfinite(float(pt[1]))
+                                    for pt in stroke
+                                ):
+                                    raise ValueError(
+                                        "Штрихи подписи содержат некорректные координаты."
+                                    )
+                                sh = page.new_shape()
+                                if len(stroke) == 1:
+                                    pt = stroke[0]
+                                    sh.draw_circle(
+                                        pymupdf_mod.Point(float(pt[0]), float(pt[1])),
+                                        max(0.5, float(inst.stroke_width_pt) / 2.0),
+                                    )
+                                    sh.finish(
+                                        fill=inst.color_rgb,
+                                        color=None,
+                                        fill_opacity=float(inst.opacity),
+                                    )
+                                else:
+                                    sh.draw_polyline(
+                                        [
+                                            pymupdf_mod.Point(float(px), float(py))
+                                            for px, py in stroke
+                                        ]
+                                    )
+                                    sh.finish(
+                                        color=inst.color_rgb,
+                                        fill=None,
+                                        width=float(inst.stroke_width_pt),
+                                        lineCap=1,
+                                        lineJoin=1,
+                                        stroke_opacity=float(inst.opacity),
+                                    )
+                                sh.commit(overlay=True)
+                            pages_with_drawings.add(page_idx)
+                        elif isinstance(inst, ImageOverlayInstruction):
+                            vals = (
+                                inst.x_pt,
+                                inst.y_pt,
+                                inst.width_pt,
+                                inst.height_pt,
+                                inst.opacity,
+                            )
+                            if (
+                                any(not isfinite(v) for v in vals)
+                                or inst.width_pt <= 0
+                                or inst.height_pt <= 0
+                            ):
+                                raise ValueError(
+                                    "Скан подписи содержит некорректные размеры или координаты."
+                                )
+                            if not (0.0 < inst.opacity <= 1.0) or not inst.png_bytes:
+                                raise ValueError("Некорректные параметры PNG-подписи.")
+                            stream_bytes = inst.png_bytes
+                            if float(inst.opacity) < 0.999:
+                                with (
+                                    BytesIO(inst.png_bytes) as in_buf,
+                                    Image.open(in_buf) as raw_img,
+                                ):
+                                    rgba = raw_img.convert("RGBA")
+                                    alpha = rgba.getchannel("A").point(
+                                        lambda a: max(0, min(255, round(a * float(inst.opacity))))
+                                    )
+                                    rgba.putalpha(alpha)
+                                    with BytesIO() as out_buf:
+                                        rgba.save(out_buf, format="PNG")
+                                        stream_bytes = out_buf.getvalue()
+                            page.insert_image(
+                                pymupdf_mod.Rect(
+                                    float(inst.x_pt),
+                                    float(inst.y_pt),
+                                    float(inst.x_pt) + float(inst.width_pt),
+                                    float(inst.y_pt) + float(inst.height_pt),
+                                ),
+                                stream=stream_bytes,
+                                keep_proportion=False,
+                                overlay=True,
+                                rotate=int(inst.rotation_deg) % 360,
+                            )
+                            pages_with_images.add(page_idx)
+                        else:
+                            raise ValueError("Неизвестный тип элемента редактирования PDF.")
+                finally:
+                    if saved_rot:
+                        page.set_rotation(saved_rot)
 
-            if req.subset_fonts and req.text_overlays:
+            if req.subset_fonts and has_font_overlays:
                 doc.subset_fonts()
 
             expected_pages = doc.page_count
@@ -548,6 +808,14 @@ def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
                         raise ValueError(
                             f"Проверка экспорта не подтвердила наличие добавленного текста на странице {idx + 1}."
                         )
+                if idx in pages_with_drawings and len(page.get_drawings()) == 0:
+                    raise ValueError(
+                        f"Проверка экспорта не подтвердила векторные элементы на странице {idx + 1}."
+                    )
+                if idx in pages_with_images and len(page.get_images()) == 0:
+                    raise ValueError(
+                        f"Проверка экспорта не подтвердила добавленную PNG-подпись на странице {idx + 1}."
+                    )
             return PdfInfo(req.output_path, reopened.page_count, tuple(sizes))
 
     if isinstance(req, ValidatePdfRequest):

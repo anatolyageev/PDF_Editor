@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from datetime import date
 from math import hypot
 from pathlib import Path
 
@@ -15,23 +16,30 @@ from PySide6.QtGui import (
     QFontDatabase,
     QIcon,
     QPainter,
+    QPainterPath,
     QPen,
+    QPixmap,
+    QPolygonF,
     QTransform,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QColorDialog,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QGraphicsItem,
+    QGraphicsPathItem,
     QGraphicsPixmapItem,
+    QGraphicsRectItem,
     QGraphicsScene,
     QGraphicsView,
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListView,
     QListWidget,
     QListWidgetItem,
@@ -51,20 +59,32 @@ from ..geometry import (
     FONT_SIZE_MIN_PT,
     ViewTransform,
 )
-from ..model import DEFAULT_HISTORY_MAX_ENTRIES
+from ..model import DEFAULT_HISTORY_MAX_BYTES, DEFAULT_HISTORY_MAX_ENTRIES
 from ..pdf_editor import (
+    INK_WIDTH_MAX_PT,
+    INK_WIDTH_MIN_PT,
     PdfDocumentSession,
+    PdfImageOverlay,
+    PdfInkOverlay,
+    PdfOverlay,
     PdfPageCoordinateAdapter,
     PdfPageState,
     PdfSessionSnapshot,
     PdfSource,
+    PdfStampOverlay,
     PdfTextOverlay,
+    PdfWhiteoutOverlay,
     _next_page_id,
     _next_session_generation,
     _next_source_id,
-    check_text_overlay_fit,
+    check_overlay_fit,
+    create_upright_image_overlay,
+    create_upright_stamp_overlay,
     create_upright_text_overlay,
+    create_upright_whiteout_overlay,
     export_edited_pdf,
+    load_png_signature_bytes,
+    ordered_page_overlays,
     validate_overlay_for_page,
 )
 from ..pdf_worker import (
@@ -108,6 +128,21 @@ def _qfont_for_overlay(family: str, size_pt: float) -> QFont:
     return font
 
 
+def _qpixmap_from_png_bytes(png_bytes: bytes) -> QPixmap:
+    pm = QPixmap()
+    pm.loadFromData(png_bytes, "PNG")
+    return pm
+
+
+def _page_image_bytes(pages: tuple[PdfPageState, ...]) -> dict[int, int]:
+    retained: dict[int, int] = {}
+    for page in pages:
+        for ov in page.overlays:
+            if isinstance(ov, PdfImageOverlay):
+                retained[id(ov.png_bytes)] = len(ov.png_bytes)
+    return retained
+
+
 @dataclass(frozen=True)
 class _PdfUndoEntry:
     pages: tuple[PdfPageState, ...]
@@ -117,14 +152,22 @@ class _PdfUndoEntry:
 class PdfUndoStack:
     """Bounded parametric Undo/Redo stack owned independently by PDF Editor mode."""
 
-    def __init__(self, *, max_entries: int = DEFAULT_HISTORY_MAX_ENTRIES):
+    def __init__(
+        self,
+        *,
+        max_entries: int = DEFAULT_HISTORY_MAX_ENTRIES,
+        max_history_bytes: int = DEFAULT_HISTORY_MAX_BYTES,
+    ):
         self.max_entries = max(1, int(max_entries))
+        self.max_history_bytes = max(0, int(max_history_bytes))
         self._entries: list[_PdfUndoEntry] = [_PdfUndoEntry(())]
         self._cursor = 0
+        self.evicted_by_bytes = False
 
     def reset(self, pages: tuple[PdfPageState, ...]) -> None:
         self._entries = [_PdfUndoEntry(tuple(pages))]
         self._cursor = 0
+        self.evicted_by_bytes = False
 
     @property
     def current(self) -> tuple[PdfPageState, ...]:
@@ -154,6 +197,33 @@ class PdfUndoStack:
     def redo_label(self) -> str | None:
         return self._entries[self._cursor + 1].label if self.can_redo else None
 
+    @property
+    def history_bytes(self) -> int:
+        active_ids = set(_page_image_bytes(self.current))
+        retained: dict[int, int] = {}
+        for idx, entry in enumerate(self._entries):
+            if idx == self._cursor:
+                continue
+            for img_id, nbytes in _page_image_bytes(entry.pages).items():
+                if img_id not in active_ids:
+                    retained[img_id] = nbytes
+        return sum(retained.values())
+
+    def _enforce_budgets(self) -> None:
+        while self._cursor > self.max_entries:
+            self._entries.pop(0)
+            self._cursor -= 1
+        while self.history_bytes > self.max_history_bytes:
+            if self._cursor > 0:
+                self._entries.pop(0)
+                self._cursor -= 1
+                self.evicted_by_bytes = True
+            elif len(self._entries) - 1 > self._cursor:
+                self._entries.pop()
+                self.evicted_by_bytes = True
+            else:
+                break
+
     def push(self, pages: tuple[PdfPageState, ...], label: str = "") -> bool:
         snap = tuple(pages)
         if snap == self.current:
@@ -161,9 +231,7 @@ class PdfUndoStack:
         del self._entries[self._cursor + 1 :]
         self._entries.append(_PdfUndoEntry(snap, label))
         self._cursor = len(self._entries) - 1
-        while self._cursor > self.max_entries:
-            self._entries.pop(0)
-            self._cursor -= 1
+        self._enforce_budgets()
         return True
 
     def undo(self) -> tuple[tuple[PdfPageState, ...], str] | None:
@@ -171,12 +239,14 @@ class PdfUndoStack:
             return None
         label = self._entries[self._cursor].label
         self._cursor -= 1
+        self._enforce_budgets()
         return self.current, label
 
     def redo(self) -> tuple[tuple[PdfPageState, ...], str] | None:
         if not self.can_redo:
             return None
         self._cursor += 1
+        self._enforce_budgets()
         return self.current, self._entries[self._cursor].label
 
 
@@ -198,9 +268,7 @@ def _page_pixmap_transform(
     return QTransform(0.0, inv, -inv, 0.0, unrot_w, 0.0)
 
 
-def _visual_handle_scene_point(
-    overlay: PdfTextOverlay, adapter: PdfPageCoordinateAdapter
-) -> QPointF:
+def _visual_handle_scene_point(overlay: PdfOverlay, adapter: PdfPageCoordinateAdapter) -> QPointF:
     disp = adapter.unrotated_to_display_rect(
         (
             overlay.x_pt,
@@ -214,11 +282,158 @@ def _visual_handle_scene_point(
 
 
 class PdfOverlayItem(QGraphicsItem):
-    """Scene item rendering a ``PdfTextOverlay`` cleanly at ``1 scene unit = 1 unrotated pt``."""
+    """Scene item rendering any ``PdfOverlay`` cleanly at ``1 scene unit = 1 unrotated pt``."""
 
     def __init__(
         self,
-        overlay: PdfTextOverlay,
+        overlay: PdfOverlay,
+        *,
+        selected: bool,
+        invalid: bool,
+        accent_color: QColor,
+        adapter: PdfPageCoordinateAdapter,
+        image_pixmap: QPixmap | None = None,
+        z_value: float = 20.0,
+    ):
+        super().__init__()
+        self.overlay = overlay
+        self.selected = selected
+        self.invalid = invalid
+        self.accent_color = accent_color
+        self.adapter = adapter
+        self.image_pixmap = image_pixmap
+        self.setPos(overlay.x_pt, overlay.y_pt)
+        self.setZValue(z_value)
+
+    def boundingRect(self) -> QRectF:
+        return QRectF(-8.0, -8.0, self.overlay.width_pt + 16.0, self.overlay.height_pt + 16.0)
+
+    def paint(self, painter: QPainter, option, widget=None):
+        ov = self.overlay
+        w, h = ov.width_pt, ov.height_pt
+        box = QRectF(0.0, 0.0, w, h)
+
+        if isinstance(ov, PdfWhiteoutOverlay):
+            painter.save()
+            painter.fillRect(box, QColor(ov.color_hex))
+            if not self.selected and not self.invalid:
+                hint_pen = QPen(QColor(148, 163, 184, 150), 1.0, Qt.PenStyle.DashLine)
+                hint_pen.setCosmetic(True)
+                painter.setPen(hint_pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRect(box)
+            painter.restore()
+            return
+
+        if isinstance(ov, PdfTextOverlay):
+            painter.save()
+            painter.setOpacity(ov.opacity)
+            painter.setPen(QColor(ov.color_hex))
+            painter.setFont(_qfont_for_overlay(ov.font_family, ov.font_size_pt))
+            flags = _TEXT_ALIGN_FLAGS[ov.align] | Qt.TextFlag.TextWordWrap
+            rot = ov.rotation_deg % 360
+            if rot == 0:
+                painter.drawText(QRectF(0.0, 0.0, w, h), flags, ov.text)
+            elif rot == 90:
+                painter.translate(0.0, h)
+                painter.rotate(-90.0)
+                painter.drawText(QRectF(0.0, 0.0, h, w), flags, ov.text)
+            elif rot == 180:
+                painter.translate(w, h)
+                painter.rotate(180.0)
+                painter.drawText(QRectF(0.0, 0.0, w, h), flags, ov.text)
+            else:
+                painter.translate(w, 0.0)
+                painter.rotate(90.0)
+                painter.drawText(QRectF(0.0, 0.0, h, w), flags, ov.text)
+            painter.restore()
+        elif isinstance(ov, PdfStampOverlay):
+            painter.save()
+            painter.setOpacity(ov.opacity)
+            painter.setPen(QColor(ov.color_hex))
+            painter.setFont(_qfont_for_overlay(ov.font_family, ov.size_pt))
+            flags = Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap
+            rot = ov.rotation_deg % 360
+            if rot == 0:
+                painter.drawText(QRectF(0.0, 0.0, w, h), flags, ov.label)
+            elif rot == 90:
+                painter.translate(0.0, h)
+                painter.rotate(-90.0)
+                painter.drawText(QRectF(0.0, 0.0, h, w), flags, ov.label)
+            elif rot == 180:
+                painter.translate(w, h)
+                painter.rotate(180.0)
+                painter.drawText(QRectF(0.0, 0.0, w, h), flags, ov.label)
+            else:
+                painter.translate(w, 0.0)
+                painter.rotate(90.0)
+                painter.drawText(QRectF(0.0, 0.0, h, w), flags, ov.label)
+            painter.restore()
+        elif isinstance(ov, PdfInkOverlay):
+            painter.save()
+            painter.setOpacity(ov.opacity)
+            pen = QPen(
+                QColor(ov.color_hex),
+                ov.stroke_width_pt,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+            painter.setPen(pen)
+            for stroke in ov.strokes_pt:
+                if len(stroke) == 1:
+                    px, py = stroke[0]
+                    radius = max(0.5, ov.stroke_width_pt / 2.0)
+                    painter.setBrush(QColor(ov.color_hex))
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.drawEllipse(QPointF(px - ov.x_pt, py - ov.y_pt), radius, radius)
+                    painter.setPen(pen)
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                else:
+                    poly = QPolygonF([QPointF(px - ov.x_pt, py - ov.y_pt) for px, py in stroke])
+                    painter.drawPolyline(poly)
+            painter.restore()
+        elif isinstance(ov, PdfImageOverlay):
+            pm = (
+                self.image_pixmap
+                if self.image_pixmap is not None
+                else _qpixmap_from_png_bytes(ov.png_bytes)
+            )
+            if not pm.isNull():
+                painter.save()
+                painter.setOpacity(ov.opacity)
+                rot = ov.rotation_deg % 360
+                src_rect = QRectF(pm.rect())
+                if rot == 0:
+                    painter.drawPixmap(QRectF(0.0, 0.0, w, h), pm, src_rect)
+                elif rot == 90:
+                    painter.translate(0.0, h)
+                    painter.rotate(-90.0)
+                    painter.drawPixmap(QRectF(0.0, 0.0, h, w), pm, src_rect)
+                elif rot == 180:
+                    painter.translate(w, h)
+                    painter.rotate(180.0)
+                    painter.drawPixmap(QRectF(0.0, 0.0, w, h), pm, src_rect)
+                else:
+                    painter.translate(w, 0.0)
+                    painter.rotate(90.0)
+                    painter.drawPixmap(QRectF(0.0, 0.0, h, w), pm, src_rect)
+                painter.restore()
+
+        if not self.selected and not self.invalid:
+            pen = QPen(QColor(100, 116, 139, 90), 1.0, Qt.PenStyle.DotLine)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(box)
+
+
+class _SelectionDecorItem(QGraphicsItem):
+    """High-z selection/error outline and resize handle rendered above all page overlays."""
+
+    def __init__(
+        self,
+        overlay: PdfOverlay,
         *,
         selected: bool,
         invalid: bool,
@@ -232,56 +447,22 @@ class PdfOverlayItem(QGraphicsItem):
         self.accent_color = accent_color
         self.adapter = adapter
         self.setPos(overlay.x_pt, overlay.y_pt)
-        self.setZValue(30 if selected else 20)
+        self.setZValue(110.0 if selected else 100.0)
 
     def boundingRect(self) -> QRectF:
-        return QRectF(-6.0, -6.0, self.overlay.width_pt + 12.0, self.overlay.height_pt + 12.0)
+        return QRectF(-8.0, -8.0, self.overlay.width_pt + 16.0, self.overlay.height_pt + 16.0)
 
     def paint(self, painter: QPainter, option, widget=None):
         ov = self.overlay
-        w, h = ov.width_pt, ov.height_pt
-
-        painter.save()
-        painter.setOpacity(ov.opacity)
-        painter.setPen(QColor(ov.color_hex))
-        painter.setFont(_qfont_for_overlay(ov.font_family, ov.font_size_pt))
-        flags = _TEXT_ALIGN_FLAGS[ov.align] | Qt.TextFlag.TextWordWrap
-        rot = ov.rotation_deg % 360
-        if rot == 0:
-            painter.drawText(QRectF(0.0, 0.0, w, h), flags, ov.text)
-        elif rot == 90:
-            painter.translate(0.0, h)
-            painter.rotate(-90.0)
-            painter.drawText(QRectF(0.0, 0.0, h, w), flags, ov.text)
-        elif rot == 180:
-            painter.translate(w, h)
-            painter.rotate(180.0)
-            painter.drawText(QRectF(0.0, 0.0, w, h), flags, ov.text)
-        else:
-            painter.translate(w, 0.0)
-            painter.rotate(90.0)
-            painter.drawText(QRectF(0.0, 0.0, h, w), flags, ov.text)
-        painter.restore()
-
-        box = QRectF(0.0, 0.0, w, h)
+        box = QRectF(0.0, 0.0, ov.width_pt, ov.height_pt)
         if self.invalid:
             pen = QPen(QColor("#dc2626"), 1.5, Qt.PenStyle.DashLine)
-            pen.setCosmetic(True)
-            painter.setPen(pen)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRect(box)
-        elif self.selected:
-            pen = QPen(self.accent_color, 1.5, Qt.PenStyle.SolidLine)
-            pen.setCosmetic(True)
-            painter.setPen(pen)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRect(box)
         else:
-            pen = QPen(QColor(100, 116, 139, 90), 1.0, Qt.PenStyle.DotLine)
-            pen.setCosmetic(True)
-            painter.setPen(pen)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRect(box)
+            pen = QPen(self.accent_color, 1.5, Qt.PenStyle.SolidLine)
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(box)
 
         if self.selected:
             handle_scene = _visual_handle_scene_point(ov, self.adapter)
@@ -300,6 +481,9 @@ class PdfPageCanvas(QGraphicsView):
     """Interactive PDF page canvas in unrotated PDF points with separate rotation transform."""
 
     textPlaceRequested = Signal(float, float)
+    whiteoutPlaceRequested = Signal(float, float, float, float)
+    stampPlaceRequested = Signal(float, float)
+    inkStrokeCompleted = Signal(object)
     overlaySelected = Signal(object)
     overlayEditRequested = Signal(str)
     overlayMovedOrResized = Signal(str, object, str)
@@ -329,23 +513,36 @@ class PdfPageCanvas(QGraphicsView):
         self._zoom: float = 1.0
         self.auto_fit: bool = True
         self._tool_mode: str = "select"
-        self._overlays: list[PdfTextOverlay] = []
+        self._overlays: list[PdfOverlay] = []
         self._invalid_ids: set[str] = set()
         self.selected_overlay_id: str | None = None
 
         self._paper_item = None
         self._pixmap_item: QGraphicsPixmapItem | None = None
         self.overlay_items: dict[str, PdfOverlayItem] = {}
+        self._decor_items: list[_SelectionDecorItem] = []
+        self._image_pixmaps: dict[tuple[str, int], QPixmap] = {}
 
         self._drag_kind: str | None = None
         self._drag_id: str | None = None
         self._drag_start_scene: QPointF | None = None
-        self._drag_origin: PdfTextOverlay | None = None
-        self._drag_current: PdfTextOverlay | None = None
+        self._drag_origin: PdfOverlay | None = None
+        self._drag_current: PdfOverlay | None = None
+
+        self._whiteout_start: QPointF | None = None
+        self._whiteout_preview_item: QGraphicsRectItem | None = None
+        self._ink_points: list[tuple[float, float]] | None = None
+        self._ink_preview_item: QGraphicsPathItem | None = None
+        self._ink_preview_color: str = "#111827"
+        self._ink_preview_width: float = 2.0
 
     @property
     def is_dragging(self) -> bool:
-        return self._drag_id is not None
+        return (
+            self._drag_id is not None
+            or self._whiteout_start is not None
+            or self._ink_points is not None
+        )
 
     @property
     def zoom_factor(self) -> float:
@@ -364,12 +561,12 @@ class PdfPageCanvas(QGraphicsView):
         self._rebuild_overlay_items()
 
     def set_tool_mode(self, mode: str) -> None:
-        if mode not in ("select", "text"):
+        if mode not in ("select", "text", "whiteout", "stamp", "ink"):
             raise ValueError(f"Unknown PDF tool mode: {mode!r}")
-        if self._drag_id is not None:
+        if self.is_dragging:
             self.cancel_drag()
         self._tool_mode = mode
-        if mode == "text":
+        if mode != "select":
             self.setDragMode(QGraphicsView.DragMode.NoDrag)
             self.viewport().setCursor(Qt.CursorShape.CrossCursor)
         else:
@@ -383,6 +580,8 @@ class PdfPageCanvas(QGraphicsView):
         self._invalid_ids.clear()
         self.selected_overlay_id = None
         self.overlay_items.clear()
+        self._decor_items.clear()
+        self._image_pixmaps.clear()
         self._paper_item = None
         self._pixmap_item = None
         self.scene().clear()
@@ -394,11 +593,12 @@ class PdfPageCanvas(QGraphicsView):
         adapter: PdfPageCoordinateAdapter,
         image: Image.Image | None,
         render_scale: float,
-        overlays: tuple[PdfTextOverlay, ...] | list[PdfTextOverlay],
+        overlays: tuple[PdfOverlay, ...] | list[PdfOverlay],
         *,
         invalid_ids: set[str] | None = None,
         preserve_view: bool = False,
     ) -> None:
+        self.cancel_drag(emit=False)
         prev_rot = self._adapter.effective_rotation if self._adapter is not None else None
         prev_h_val = self.horizontalScrollBar().value()
         prev_v_val = self.verticalScrollBar().value()
@@ -417,6 +617,7 @@ class PdfPageCanvas(QGraphicsView):
         w = adapter.unrotated_width_pt
         h = adapter.unrotated_height_pt
         self.overlay_items.clear()
+        self._decor_items.clear()
         self.scene().clear()
         self._paper_item = self.scene().addRect(
             QRectF(0.0, 0.0, w, h),
@@ -451,7 +652,7 @@ class PdfPageCanvas(QGraphicsView):
 
     def set_overlays(
         self,
-        overlays: tuple[PdfTextOverlay, ...] | list[PdfTextOverlay],
+        overlays: tuple[PdfOverlay, ...] | list[PdfOverlay],
         *,
         invalid_ids: set[str] | None = None,
     ) -> None:
@@ -473,28 +674,70 @@ class PdfPageCanvas(QGraphicsView):
         if emit:
             self.overlaySelected.emit(overlay_id)
 
+    def _pixmap_for_overlay(self, overlay: PdfImageOverlay) -> QPixmap:
+        key = (overlay.id, id(overlay.png_bytes))
+        pm = self._image_pixmaps.get(key)
+        if pm is None:
+            pm = _qpixmap_from_png_bytes(overlay.png_bytes)
+            self._image_pixmaps[key] = pm
+        return pm
+
     def _rebuild_overlay_items(self) -> None:
         for item in self.overlay_items.values():
             if item.scene() is self.scene():
                 self.scene().removeItem(item)
         self.overlay_items.clear()
+        for decor in self._decor_items:
+            if decor.scene() is self.scene():
+                self.scene().removeItem(decor)
+        self._decor_items.clear()
+
         if self._adapter is None:
+            self._image_pixmaps.clear()
             return
-        for ov in self._overlays:
+
+        active_img_keys = {
+            (ov.id, id(ov.png_bytes)) for ov in self._overlays if isinstance(ov, PdfImageOverlay)
+        }
+        for stale_key in [k for k in self._image_pixmaps if k not in active_img_keys]:
+            self._image_pixmaps.pop(stale_key, None)
+
+        ordered = ordered_page_overlays(self._overlays)
+        for idx, ov in enumerate(ordered):
             display_ov = (
                 self._drag_current
                 if self._drag_id == ov.id and self._drag_current is not None
                 else ov
             )
+            is_selected = display_ov.id == self.selected_overlay_id
+            is_invalid = display_ov.id in self._invalid_ids
+            base_z = 15.0 if isinstance(display_ov, PdfWhiteoutOverlay) else 20.0
+            pm = (
+                self._pixmap_for_overlay(display_ov)
+                if isinstance(display_ov, PdfImageOverlay)
+                else None
+            )
             item = PdfOverlayItem(
                 display_ov,
-                selected=(display_ov.id == self.selected_overlay_id),
-                invalid=(display_ov.id in self._invalid_ids),
+                selected=is_selected,
+                invalid=is_invalid,
                 accent_color=self._accent_color,
                 adapter=self._adapter,
+                image_pixmap=pm,
+                z_value=base_z + idx * 0.001,
             )
             self.scene().addItem(item)
             self.overlay_items[display_ov.id] = item
+            if is_selected or is_invalid:
+                decor = _SelectionDecorItem(
+                    display_ov,
+                    selected=is_selected,
+                    invalid=is_invalid,
+                    accent_color=self._accent_color,
+                    adapter=self._adapter,
+                )
+                self.scene().addItem(decor)
+                self._decor_items.append(decor)
 
     def _apply_view_transform(self) -> None:
         rot = self._adapter.effective_rotation if self._adapter is not None else 0
@@ -533,9 +776,9 @@ class PdfPageCanvas(QGraphicsView):
                 return QPointF(self.mapFromScene(scene_pt))
         return None
 
-    def _hit_test_overlay(self, scene_pt: QPointF) -> PdfTextOverlay | None:
+    def _hit_test_overlay(self, scene_pt: QPointF) -> PdfOverlay | None:
         pad = 3.0 / max(self._zoom, 0.25)
-        for ov in reversed(self._overlays):
+        for ov in reversed(ordered_page_overlays(self._overlays)):
             if (
                 ov.x_pt - pad <= scene_pt.x() <= ov.x_pt + ov.width_pt + pad
                 and ov.y_pt - pad <= scene_pt.y() <= ov.y_pt + ov.height_pt + pad
@@ -543,20 +786,34 @@ class PdfPageCanvas(QGraphicsView):
                 return ov
         return None
 
-    def _is_on_resize_handle(self, viewport_pos: QPointF, overlay: PdfTextOverlay) -> bool:
+    def _is_on_resize_handle(self, viewport_pos: QPointF, overlay: PdfOverlay) -> bool:
         if self._adapter is None:
             return False
         handle_vp = QPointF(self.mapFromScene(_visual_handle_scene_point(overlay, self._adapter)))
         return hypot(viewport_pos.x() - handle_vp.x(), viewport_pos.y() - handle_vp.y()) <= 10.0
 
+    def _clear_draft_previews(self) -> None:
+        if self._whiteout_preview_item is not None:
+            if self._whiteout_preview_item.scene() is self.scene():
+                self.scene().removeItem(self._whiteout_preview_item)
+            self._whiteout_preview_item = None
+        if self._ink_preview_item is not None:
+            if self._ink_preview_item.scene() is self.scene():
+                self.scene().removeItem(self._ink_preview_item)
+            self._ink_preview_item = None
+
     def cancel_drag(self, *, emit: bool = True) -> bool:
-        if self._drag_id is None:
+        was_active = self.is_dragging
+        if not was_active:
             return False
         self._drag_kind = None
         self._drag_id = None
         self._drag_start_scene = None
         self._drag_origin = None
         self._drag_current = None
+        self._whiteout_start = None
+        self._ink_points = None
+        self._clear_draft_previews()
         self._rebuild_overlay_items()
         if emit:
             self.draftChanged.emit(False)
@@ -571,6 +828,13 @@ class PdfPageCanvas(QGraphicsView):
         if self.auto_fit and self._adapter is not None:
             self.fit_page()
 
+    def _clamp_scene_point(self, scene_pt: QPointF) -> QPointF:
+        assert self._adapter is not None
+        return QPointF(
+            max(0.0, min(float(scene_pt.x()), self._adapter.unrotated_width_pt)),
+            max(0.0, min(float(scene_pt.y()), self._adapter.unrotated_height_pt)),
+        )
+
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and self._adapter is not None:
             scene_pt = self.mapToScene(event.position().toPoint())
@@ -579,6 +843,42 @@ class PdfPageCanvas(QGraphicsView):
             if self._tool_mode == "text":
                 if 0.0 <= scene_pt.x() <= w and 0.0 <= scene_pt.y() <= h:
                     self.textPlaceRequested.emit(float(scene_pt.x()), float(scene_pt.y()))
+                event.accept()
+                return
+            if self._tool_mode == "stamp":
+                if 0.0 <= scene_pt.x() <= w and 0.0 <= scene_pt.y() <= h:
+                    self.stampPlaceRequested.emit(float(scene_pt.x()), float(scene_pt.y()))
+                event.accept()
+                return
+            if self._tool_mode == "whiteout":
+                if 0.0 <= scene_pt.x() <= w and 0.0 <= scene_pt.y() <= h:
+                    self._whiteout_start = QPointF(scene_pt.x(), scene_pt.y())
+                    pen = QPen(self._accent_color, 1.25, Qt.PenStyle.DashLine)
+                    pen.setCosmetic(True)
+                    self._whiteout_preview_item = self.scene().addRect(
+                        QRectF(self._whiteout_start, self._whiteout_start),
+                        pen,
+                        QColor("#ffffff"),
+                    )
+                    self._whiteout_preview_item.setZValue(120.0)
+                    self.draftChanged.emit(True)
+                event.accept()
+                return
+            if self._tool_mode == "ink":
+                if 0.0 <= scene_pt.x() <= w and 0.0 <= scene_pt.y() <= h:
+                    p = (round(float(scene_pt.x()), 2), round(float(scene_pt.y()), 2))
+                    self._ink_points = [p]
+                    path = QPainterPath(QPointF(*p))
+                    pen = QPen(
+                        QColor(self._ink_preview_color),
+                        self._ink_preview_width,
+                        Qt.PenStyle.SolidLine,
+                        Qt.PenCapStyle.RoundCap,
+                        Qt.PenJoinStyle.RoundJoin,
+                    )
+                    self._ink_preview_item = self.scene().addPath(path, pen)
+                    self._ink_preview_item.setZValue(120.0)
+                    self.draftChanged.emit(True)
                 event.accept()
                 return
 
@@ -612,6 +912,27 @@ class PdfPageCanvas(QGraphicsView):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
+        if self._adapter is not None and self._whiteout_start is not None:
+            clamped = self._clamp_scene_point(self.mapToScene(event.position().toPoint()))
+            if self._whiteout_preview_item is not None:
+                self._whiteout_preview_item.setRect(
+                    QRectF(self._whiteout_start, clamped).normalized()
+                )
+            event.accept()
+            return
+
+        if self._adapter is not None and self._ink_points is not None:
+            clamped = self._clamp_scene_point(self.mapToScene(event.position().toPoint()))
+            pt = (round(float(clamped.x()), 2), round(float(clamped.y()), 2))
+            if pt != self._ink_points[-1]:
+                self._ink_points.append(pt)
+                if self._ink_preview_item is not None:
+                    path = self._ink_preview_item.path()
+                    path.lineTo(QPointF(*pt))
+                    self._ink_preview_item.setPath(path)
+            event.accept()
+            return
+
         if (
             self._drag_id is not None
             and self._adapter is not None
@@ -625,9 +946,15 @@ class PdfPageCanvas(QGraphicsView):
             if self._drag_kind == "move":
                 dx = scene_pt.x() - self._drag_start_scene.x()
                 dy = scene_pt.y() - self._drag_start_scene.y()
-                nx = max(0.0, min(orig.x_pt + dx, w - orig.width_pt))
-                ny = max(0.0, min(orig.y_pt + dy, h - orig.height_pt))
-                self._drag_current = replace(orig, x_pt=round(nx, 2), y_pt=round(ny, 2))
+                if isinstance(orig, PdfInkOverlay):
+                    min_x, min_y, max_x, max_y = orig.raw_bounds_pt
+                    cdx = max(-min_x, min(dx, w - max_x))
+                    cdy = max(-min_y, min(dy, h - max_y))
+                    self._drag_current = orig.translated(cdx, cdy)
+                else:
+                    nx = max(0.0, min(orig.x_pt + dx, w - orig.width_pt))
+                    ny = max(0.0, min(orig.y_pt + dy, h - orig.height_pt))
+                    self._drag_current = replace(orig, x_pt=round(nx, 2), y_pt=round(ny, 2))
             else:
                 disp_w, disp_h = self._adapter.display_size_pt
                 disp_orig = self._adapter.unrotated_to_display_rect(
@@ -639,24 +966,102 @@ class PdfPageCanvas(QGraphicsView):
                     )
                 )
                 cur_disp = self._adapter.unrotated_to_display_point((scene_pt.x(), scene_pt.y()))
-                new_dx1 = max(disp_orig[0] + 24.0, min(cur_disp[0], disp_w))
-                new_dy1 = max(disp_orig[1] + 18.0, min(cur_disp[1], disp_h))
+                if isinstance(orig, PdfWhiteoutOverlay):
+                    min_dw, min_dh = 10.0, 8.0
+                elif isinstance(orig, PdfStampOverlay):
+                    min_dw, min_dh = 16.0, 16.0
+                elif isinstance(orig, (PdfInkOverlay, PdfImageOverlay)):
+                    min_dw, min_dh = 16.0, 12.0
+                else:
+                    min_dw, min_dh = 24.0, 18.0
+
+                new_dx1 = max(disp_orig[0] + min_dw, min(cur_disp[0], disp_w))
+                new_dy1 = max(disp_orig[1] + min_dh, min(cur_disp[1], disp_h))
+                if isinstance(orig, PdfImageOverlay):
+                    old_dw = max(disp_orig[2] - disp_orig[0], 1e-6)
+                    old_dh = max(disp_orig[3] - disp_orig[1], 1e-6)
+                    max_scale_x = (disp_w - disp_orig[0]) / old_dw
+                    max_scale_y = (disp_h - disp_orig[1]) / old_dh
+                    min_scale = max(min_dw / old_dw, min_dh / old_dh)
+                    cand_scale = min(
+                        (new_dx1 - disp_orig[0]) / old_dw, (new_dy1 - disp_orig[1]) / old_dh
+                    )
+                    scale = max(min_scale, min(cand_scale, max_scale_x, max_scale_y))
+                    new_dx1 = min(disp_w, disp_orig[0] + old_dw * scale)
+                    new_dy1 = min(disp_h, disp_orig[1] + old_dh * scale)
+
                 new_unrot = self._adapter.display_to_unrotated_rect(
                     (disp_orig[0], disp_orig[1], new_dx1, new_dy1)
                 )
-                self._drag_current = replace(
-                    orig,
-                    x_pt=round(new_unrot[0], 2),
-                    y_pt=round(new_unrot[1], 2),
-                    width_pt=round(max(16.0, new_unrot[2] - new_unrot[0]), 2),
-                    height_pt=round(max(16.0, new_unrot[3] - new_unrot[1]), 2),
-                )
+                nw = round(max(1.0, new_unrot[2] - new_unrot[0]), 2)
+                nh = round(max(1.0, new_unrot[3] - new_unrot[1]), 2)
+                if isinstance(orig, PdfInkOverlay):
+                    self._drag_current = orig.scaled_to_rect(
+                        round(new_unrot[0], 2),
+                        round(new_unrot[1], 2),
+                        nw,
+                        nh,
+                    )
+                elif isinstance(orig, PdfStampOverlay):
+                    old_dh = max(disp_orig[3] - disp_orig[1], 1e-6)
+                    new_dh = new_dy1 - disp_orig[1]
+                    scaled_pt = round(
+                        max(
+                            FONT_SIZE_MIN_PT,
+                            min(FONT_SIZE_MAX_PT, orig.size_pt * (new_dh / old_dh)),
+                        ),
+                        1,
+                    )
+                    self._drag_current = replace(
+                        orig,
+                        x_pt=round(new_unrot[0], 2),
+                        y_pt=round(new_unrot[1], 2),
+                        width_pt=nw,
+                        height_pt=nh,
+                        size_pt=scaled_pt,
+                    )
+                else:
+                    self._drag_current = replace(
+                        orig,
+                        x_pt=round(new_unrot[0], 2),
+                        y_pt=round(new_unrot[1], 2),
+                        width_pt=nw,
+                        height_pt=nh,
+                    )
             self._rebuild_overlay_items()
             event.accept()
             return
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._whiteout_start is not None:
+            end_pt = self._clamp_scene_point(self.mapToScene(event.position().toPoint()))
+            rect = QRectF(self._whiteout_start, end_pt).normalized()
+            self._whiteout_start = None
+            self._clear_draft_previews()
+            self.draftChanged.emit(False)
+            self.whiteoutPlaceRequested.emit(
+                round(rect.left(), 2),
+                round(rect.top(), 2),
+                round(rect.right(), 2),
+                round(rect.bottom(), 2),
+            )
+            event.accept()
+            return
+
+        if event.button() == Qt.MouseButton.LeftButton and self._ink_points is not None:
+            clamped = self._clamp_scene_point(self.mapToScene(event.position().toPoint()))
+            end_pt = (round(float(clamped.x()), 2), round(float(clamped.y()), 2))
+            if end_pt != self._ink_points[-1]:
+                self._ink_points.append(end_pt)
+            captured = tuple(self._ink_points)
+            self._ink_points = None
+            self._clear_draft_previews()
+            self.draftChanged.emit(False)
+            self.inkStrokeCompleted.emit(captured)
+            event.accept()
+            return
+
         if event.button() == Qt.MouseButton.LeftButton and self._drag_id is not None:
             drag_kind = self._drag_kind
             drag_id = self._drag_id
@@ -670,9 +1075,9 @@ class PdfPageCanvas(QGraphicsView):
             self.draftChanged.emit(False)
             if updated is not None and orig is not None and updated != orig:
                 label = (
-                    "Перемещение текста в PDF"
+                    "Перемещение элемента в PDF"
                     if drag_kind == "move"
-                    else "Изменение рамки текста в PDF"
+                    else "Изменение рамки элемента в PDF"
                 )
                 self.overlayMovedOrResized.emit(drag_id, updated, label)
             else:
@@ -697,7 +1102,7 @@ class PdfPageCanvas(QGraphicsView):
             if self.cancel_drag():
                 event.accept()
                 return
-            if self._tool_mode == "text":
+            if self._tool_mode != "select":
                 self.set_tool_mode("select")
                 self.toolCancelled.emit()
                 event.accept()
@@ -711,6 +1116,180 @@ class PdfPageCanvas(QGraphicsView):
             event.accept()
             return
         super().keyPressEvent(event)
+
+
+class _SignaturePadWidget(QWidget):
+    """In-memory freehand stroke capture surface (no automatic smoothing or disk storage)."""
+
+    strokesChanged = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumSize(360, 150)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.strokes: list[list[tuple[float, float]]] = []
+        self._active_stroke: list[tuple[float, float]] | None = None
+        self.stroke_color: str = "#111827"
+        self.stroke_width_pt: float = 2.0
+
+    def clear(self) -> None:
+        self.strokes.clear()
+        self._active_stroke = None
+        self.update()
+        self.strokesChanged.emit()
+
+    def _clamped_pos(self, pos: QPointF) -> tuple[float, float]:
+        x = max(2.0, min(float(pos.x()), float(max(4, self.width() - 2))))
+        y = max(2.0, min(float(pos.y()), float(max(4, self.height() - 2))))
+        return (round(x, 2), round(y, 2))
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._active_stroke = [self._clamped_pos(event.position())]
+            self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._active_stroke is not None:
+            pt = self._clamped_pos(event.position())
+            if pt != self._active_stroke[-1]:
+                self._active_stroke.append(pt)
+                self.update()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._active_stroke is not None:
+            pt = self._clamped_pos(event.position())
+            if pt != self._active_stroke[-1]:
+                self._active_stroke.append(pt)
+            self.strokes.append(self._active_stroke)
+            self._active_stroke = None
+            self.update()
+            self.strokesChanged.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.fillRect(self.rect(), QColor("#ffffff"))
+        painter.setPen(QPen(QColor("#cbd5e1"), 1.0))
+        painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
+
+        pen = QPen(
+            QColor(self.stroke_color),
+            self.stroke_width_pt,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+            Qt.PenJoinStyle.RoundJoin,
+        )
+        all_strokes = list(self.strokes)
+        if self._active_stroke is not None:
+            all_strokes.append(self._active_stroke)
+        for stroke in all_strokes:
+            if len(stroke) == 1:
+                px, py = stroke[0]
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(self.stroke_color))
+                r = max(1.0, self.stroke_width_pt / 2.0)
+                painter.drawEllipse(QPointF(px, py), r, r)
+            else:
+                painter.setPen(pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPolyline(QPolygonF([QPointF(px, py) for px, py in stroke]))
+        painter.end()
+
+
+class SignaturePadDialog(QDialog):
+    """Modal Russian dialog for capturing multi-stroke freehand signatures in memory."""
+
+    def __init__(self, parent=None, *, color_hex: str = "#111827", stroke_width: float = 2.0):
+        super().__init__(parent)
+        self.setWindowTitle("Подпись от руки")
+        self.setModal(True)
+        self._color_hex = color_hex
+
+        layout = QVBoxLayout(self)
+        notice = QLabel(
+            "Визуальная подпись не является криптографической электронной подписью. "
+            "Штрихи хранятся только в памяти документа и не сохраняются автоматически."
+        )
+        notice.setWordWrap(True)
+        set_widget_property(notice, "status", "muted")
+        layout.addWidget(notice)
+
+        self.pad = _SignaturePadWidget(self)
+        self.pad.stroke_color = color_hex
+        self.pad.stroke_width_pt = float(stroke_width)
+        self.pad.setAccessibleName("Поле для рисования подписи от руки")
+        layout.addWidget(self.pad, 1)
+
+        controls = QHBoxLayout()
+        controls.addWidget(QLabel("Толщина"))
+        self.stroke_width_spin = QDoubleSpinBox()
+        self.stroke_width_spin.setRange(INK_WIDTH_MIN_PT, 12.0)
+        self.stroke_width_spin.setSingleStep(0.5)
+        self.stroke_width_spin.setDecimals(1)
+        self.stroke_width_spin.setSuffix(" pt")
+        self.stroke_width_spin.setValue(float(stroke_width))
+        self.stroke_width_spin.valueChanged.connect(self._on_width_changed)
+        controls.addWidget(self.stroke_width_spin)
+
+        self.color_button = QPushButton(color_hex)
+        set_widget_property(self.color_button, "variant", "secondary")
+        self.color_button.clicked.connect(self._pick_color)
+        controls.addWidget(self.color_button)
+
+        self.clear_button = QPushButton("Очистить")
+        set_widget_property(self.clear_button, "variant", "secondary")
+        self.clear_button.clicked.connect(self.pad.clear)
+        controls.addWidget(self.clear_button)
+        controls.addStretch()
+
+        self.cancel_button = QPushButton("Отмена")
+        set_widget_property(self.cancel_button, "variant", "secondary")
+        self.cancel_button.clicked.connect(self.reject)
+        controls.addWidget(self.cancel_button)
+
+        self.accept_button = QPushButton("Вставить подпись")
+        set_widget_property(self.accept_button, "variant", "primary")
+        self.accept_button.setEnabled(False)
+        self.accept_button.clicked.connect(self.accept)
+        controls.addWidget(self.accept_button)
+        layout.addLayout(controls)
+
+        self.pad.strokesChanged.connect(
+            lambda: self.accept_button.setEnabled(bool(self.pad.strokes))
+        )
+
+    def _on_width_changed(self, value: float) -> None:
+        self.pad.stroke_width_pt = float(value)
+        self.pad.update()
+
+    def _pick_color(self) -> None:
+        picked = QColorDialog.getColor(QColor(self._color_hex), self, "Цвет подписи")
+        if picked.isValid():
+            self._color_hex = picked.name()
+            self.pad.stroke_color = self._color_hex
+            self.color_button.setText(self._color_hex)
+            self.pad.update()
+
+    @property
+    def strokes_tuple(self) -> tuple[tuple[tuple[float, float], ...], ...]:
+        return tuple(tuple(stroke) for stroke in self.pad.strokes if stroke)
+
+    @property
+    def selected_color(self) -> str:
+        return self._color_hex
+
+    @property
+    def selected_width(self) -> float:
+        return float(self.stroke_width_spin.value())
 
 
 class PdfEditorWidget(PdfWorkspaceBase):
@@ -737,6 +1316,8 @@ class PdfEditorWidget(PdfWorkspaceBase):
         self._closed = False
         self._syncing = False
         self._text_dirty_for_history = False
+        self._active_stamp_kind = "check"
+        self._date_provider = date.today
         self._page_images: dict[tuple[str, int], Image.Image] = {}
         self._overlay_errors: dict[str, str] = {}
         self._draft_text_overrides: dict[str, str] = {}
@@ -831,7 +1412,7 @@ class PdfEditorWidget(PdfWorkspaceBase):
             "Выбор",
             lambda: self.set_tool("select"),
             variant="secondary",
-            tooltip="Выделение и перемещение надписей (Esc)",
+            tooltip="Выделение и перемещение элементов (Esc)",
         )
         self.select_tool_button.setCheckable(True)
         self.select_tool_button.setChecked(True)
@@ -845,12 +1426,42 @@ class PdfEditorWidget(PdfWorkspaceBase):
         )
         self.text_tool_button.setCheckable(True)
         tools.addWidget(self.text_tool_button)
+        self.whiteout_tool_button = self._make_button(
+            "Замазка",
+            lambda: self.set_tool("whiteout"),
+            variant="secondary",
+            icon_name="whiteout",
+            tooltip="Выделите область на странице, чтобы визуально перекрыть её замазкой",
+        )
+        self.whiteout_tool_button.setCheckable(True)
+        tools.addWidget(self.whiteout_tool_button)
+        self.stamp_tool_button = self._make_button(
+            "Штамп",
+            lambda: self.set_tool("stamp"),
+            variant="secondary",
+            icon_name="stamp",
+            tooltip="Щёлкните по странице, чтобы поставить выбранный штамп (✓, ✕, дата)",
+        )
+        self.stamp_tool_button.setCheckable(True)
+        tools.addWidget(self.stamp_tool_button)
+        self.ink_tool_button = self._make_button(
+            "Подпись от руки",
+            lambda: self.set_tool("ink"),
+            variant="secondary",
+            icon_name="signature",
+            tooltip="Проведите подпись прямо на странице (сохраняются точные штрихи)",
+        )
+        self.ink_tool_button.setCheckable(True)
+        tools.addWidget(self.ink_tool_button)
         tools.addStretch()
         center_layout.addLayout(tools)
 
         self.canvas = PdfPageCanvas(self)
         self.canvas.setAccessibleName("Страница открытого PDF-документа")
         self.canvas.textPlaceRequested.connect(self.place_text_at)
+        self.canvas.whiteoutPlaceRequested.connect(self.place_whiteout_rect)
+        self.canvas.stampPlaceRequested.connect(self.place_stamp_at)
+        self.canvas.inkStrokeCompleted.connect(self._on_canvas_ink_completed)
         self.canvas.overlaySelected.connect(self._on_canvas_overlay_selected)
         self.canvas.overlayEditRequested.connect(self._focus_text_editor)
         self.canvas.overlayMovedOrResized.connect(self._on_overlay_moved_or_resized)
@@ -893,15 +1504,15 @@ class PdfEditorWidget(PdfWorkspaceBase):
         center_layout.addLayout(zoom_row)
 
         hint = QLabel(
-            "Инструмент «Текст» → щёлкните на страницу для вставки кириллической надписи. "
-            "Перетащите рамку или правый нижний маркер; Delete — удалить."
+            "Инструменты: «Текст», «Замазка», «Штамп», «Подпись от руки» и загрузка PNG-подписи. "
+            "Перетащите рамку или правый нижний маркер; Delete — удалить выбранный элемент."
         )
         hint.setWordWrap(True)
         set_widget_property(hint, "status", "muted")
         center_layout.addWidget(hint)
         splitter.addWidget(center)
 
-        # Right pane: contextual typography inspector & save status
+        # Right pane: quick tools, contextual inspector & save status
         controls = QWidget()
         controls_layout = QVBoxLayout(controls)
         controls_layout.setContentsMargins(4, 0, 2, 0)
@@ -912,16 +1523,93 @@ class PdfEditorWidget(PdfWorkspaceBase):
         self.limitations_label.hide()
         controls_layout.addWidget(self.limitations_label)
 
-        self.text_group = QGroupBox("Текст в PDF")
+        self.tools_group = QGroupBox("Штампы, замазка и подписи")
+        tools_panel_layout = QVBoxLayout(self.tools_group)
+        stamps_row = QHBoxLayout()
+        self.stamp_check_button = self._make_button(
+            "✓",
+            lambda: self.activate_stamp_preset("check"),
+            variant="secondary",
+            tooltip="Выбрать штамп «✓» и кликнуть по странице",
+            accessible_name="Быстрый штамп галочка",
+        )
+        self.stamp_cross_button = self._make_button(
+            "✕",
+            lambda: self.activate_stamp_preset("cross"),
+            variant="secondary",
+            tooltip="Выбрать штамп «✕» и кликнуть по странице",
+            accessible_name="Быстрый штамп крестик",
+        )
+        self.stamp_date_button = self._make_button(
+            "Дата",
+            lambda: self.activate_stamp_preset("date"),
+            variant="secondary",
+            tooltip="Выбрать штамп текущей даты ДД.ММ.ГГГГ и кликнуть по странице",
+            accessible_name="Быстрый штамп дата",
+        )
+        stamps_row.addWidget(self.stamp_check_button)
+        stamps_row.addWidget(self.stamp_cross_button)
+        stamps_row.addWidget(self.stamp_date_button)
+        tools_panel_layout.addLayout(stamps_row)
+
+        custom_stamp_row = QHBoxLayout()
+        self.custom_stamp_edit = QLineEdit("Согласовано")
+        self.custom_stamp_edit.setAccessibleName("Текст пользовательского штампа")
+        self.custom_stamp_edit.setPlaceholderText("Текст штампа…")
+        self.stamp_custom_button = self._make_button(
+            "Свой штамп",
+            lambda: self.activate_stamp_preset("custom", self.custom_stamp_edit.text()),
+            variant="secondary",
+            tooltip="Выбрать собственный штамп и кликнуть по странице",
+        )
+        custom_stamp_row.addWidget(self.custom_stamp_edit, 1)
+        custom_stamp_row.addWidget(self.stamp_custom_button)
+        tools_panel_layout.addLayout(custom_stamp_row)
+
+        self.signature_pad_button = self._make_button(
+            "Окно подписи…",
+            self.open_signature_pad,
+            variant="secondary",
+            icon_name="signature",
+            tooltip="Открыть окно для многоштриховой подписи от руки",
+        )
+        tools_panel_layout.addWidget(self.signature_pad_button)
+
+        self.insert_png_signature_button = self._make_button(
+            "Вставить скан подписи (PNG)",
+            self.open_png_signature_dialog,
+            variant="secondary",
+            icon_name="image_signature",
+            tooltip="Вставить прозрачный PNG-файл подписи только в текущий документ",
+        )
+        tools_panel_layout.addWidget(self.insert_png_signature_button)
+
+        self.whiteout_notice_label = QLabel(
+            "⚠ Замазка скрывает область визуально, но не удаляет данные из PDF."
+        )
+        self.whiteout_notice_label.setWordWrap(True)
+        set_widget_property(self.whiteout_notice_label, "status", "muted")
+        tools_panel_layout.addWidget(self.whiteout_notice_label)
+
+        self.signature_notice_label = QLabel(
+            "ℹ Визуальная подпись не является цифровой электронной подписью. "
+            "Штрихи и PNG-файлы не сохраняются автоматически между сеансами."
+        )
+        self.signature_notice_label.setWordWrap(True)
+        set_widget_property(self.signature_notice_label, "status", "muted")
+        tools_panel_layout.addWidget(self.signature_notice_label)
+        controls_layout.addWidget(self.tools_group)
+
+        self.text_group = QGroupBox("Свойства элемента PDF")
         text_form = QFormLayout(self.text_group)
         self.text_edit = QPlainTextEdit()
         self.text_edit.setAccessibleName("Текст выбранного блока PDF")
         self.text_edit.setPlaceholderText(
-            "Выберите надпись на странице или добавьте инструментом «Текст»…"
+            "Выберите элемент на странице или добавьте текст, штамп, замазку или подпись…"
         )
         self.text_edit.setMaximumHeight(84)
         self.text_edit.installEventFilter(self)
-        text_form.addRow("Текст", self.text_edit)
+        text_form.addRow("Текст / штамп", self.text_edit)
 
         self.font_combo = QComboBox()
         self.font_combo.setAccessibleName("Шрифт текста в PDF")
@@ -942,8 +1630,18 @@ class PdfEditorWidget(PdfWorkspaceBase):
         self.size_spin.setSuffix(" pt")
         self.size_spin.setValue(12.0)
         self.size_spin.setKeyboardTracking(False)
-        self.size_spin.setAccessibleName("Размер шрифта в пунктах")
+        self.size_spin.setAccessibleName("Размер шрифта или штампа в пунктах")
         text_form.addRow("Размер", self.size_spin)
+
+        self.stroke_width_spin = QDoubleSpinBox()
+        self.stroke_width_spin.setRange(INK_WIDTH_MIN_PT, INK_WIDTH_MAX_PT)
+        self.stroke_width_spin.setSingleStep(0.5)
+        self.stroke_width_spin.setDecimals(1)
+        self.stroke_width_spin.setSuffix(" pt")
+        self.stroke_width_spin.setValue(2.0)
+        self.stroke_width_spin.setKeyboardTracking(False)
+        self.stroke_width_spin.setAccessibleName("Толщина линии подписи")
+        text_form.addRow("Толщина линии", self.stroke_width_spin)
 
         self.opacity_spin = QDoubleSpinBox()
         self.opacity_spin.setRange(5.0, 100.0)
@@ -951,24 +1649,24 @@ class PdfEditorWidget(PdfWorkspaceBase):
         self.opacity_spin.setSuffix(" %")
         self.opacity_spin.setValue(100.0)
         self.opacity_spin.setKeyboardTracking(False)
-        self.opacity_spin.setAccessibleName("Непрозрачность текста")
+        self.opacity_spin.setAccessibleName("Непрозрачность элемента")
         text_form.addRow("Прозрачность", self.opacity_spin)
 
         self.color_button = self._make_button(
             "#111827",
             self._pick_color,
             variant="secondary",
-            tooltip="Выбрать цвет текста",
-            accessible_name="Цвет текста в PDF",
+            tooltip="Выбрать цвет текста, штампа, замазки или подписи",
+            accessible_name="Цвет элемента PDF",
         )
         text_form.addRow("Цвет", self.color_button)
 
         self.delete_button = self._make_button(
-            "Удалить блок",
+            "Удалить элемент",
             self.delete_selected_overlay,
             variant="danger",
             icon_name="remove",
-            tooltip="Удалить выбранный текстовый блок (Delete)",
+            tooltip="Удалить выбранный элемент (Delete)",
         )
         text_form.addRow(self.delete_button)
 
@@ -982,12 +1680,12 @@ class PdfEditorWidget(PdfWorkspaceBase):
         self.status_group = QGroupBox("Сохранение PDF")
         status_layout = QVBoxLayout(self.status_group)
         self.status_label = QLabel(
-            "Откройте локальный PDF-документ для просмотра или добавления текста."
+            "Откройте локальный PDF-документ для просмотра или добавления элементов."
         )
         self.status_label.setWordWrap(True)
         status_layout.addWidget(self.status_label)
         scope_note = QLabel(
-            "Исходный PDF не изменяется: при сохранении создаётся новый файл с векторным кириллическим текстом."
+            "Исходный PDF не изменяется: при сохранении создаётся новый векторный PDF-файл."
         )
         scope_note.setWordWrap(True)
         set_widget_property(scope_note, "status", "muted")
@@ -1007,14 +1705,15 @@ class PdfEditorWidget(PdfWorkspaceBase):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(controls)
-        scroll.setMinimumWidth(270)
+        scroll.setMinimumWidth(290)
         splitter.addWidget(scroll)
-        splitter.setSizes([210, 730, 310])
+        splitter.setSizes([210, 710, 330])
 
         self.text_edit.textChanged.connect(self._on_text_edited)
         self.font_combo.currentIndexChanged.connect(self._on_style_edited)
         self.align_combo.currentIndexChanged.connect(self._on_style_edited)
         self.size_spin.valueChanged.connect(self._on_style_edited)
+        self.stroke_width_spin.valueChanged.connect(self._on_style_edited)
         self.opacity_spin.valueChanged.connect(self._on_style_edited)
 
     def apply_theme_palette(self, palette: ThemePalette) -> None:
@@ -1034,13 +1733,13 @@ class PdfEditorWidget(PdfWorkspaceBase):
     def on_deactivated(self) -> None:
         self._flush_text_history()
         self.canvas.cancel_drag()
-        if self.canvas.tool_mode == "text":
+        if self.canvas.tool_mode != "select":
             self.set_tool("select")
 
     def handle_escape(self) -> bool:
         if self.canvas.cancel_drag():
             return True
-        if self.canvas.tool_mode == "text":
+        if self.canvas.tool_mode != "select":
             self.set_tool("select")
             return True
         return False
@@ -1106,6 +1805,18 @@ class PdfEditorWidget(PdfWorkspaceBase):
         self.canvas.set_tool_mode(tool)
         self.select_tool_button.setChecked(tool == "select")
         self.text_tool_button.setChecked(tool == "text")
+        self.whiteout_tool_button.setChecked(tool == "whiteout")
+        self.stamp_tool_button.setChecked(tool == "stamp")
+        self.ink_tool_button.setChecked(tool == "ink")
+
+    def activate_stamp_preset(self, kind: str, custom_label: str = "") -> None:
+        if kind == "custom" and custom_label.strip():
+            self._active_stamp_custom = custom_label.strip()
+        elif kind == "custom" and not self.custom_stamp_edit.text().strip():
+            self.custom_stamp_edit.setText(self._active_stamp_custom)
+        self._active_stamp_kind = kind
+        if self.session is not None:
+            self.set_tool("stamp")
 
     def open_document(self) -> None:
         if self.host is None or self._closed:
@@ -1351,7 +2062,7 @@ class PdfEditorWidget(PdfWorkspaceBase):
         except KeyError:
             return None
 
-    def _selected_overlay(self) -> PdfTextOverlay | None:
+    def _selected_overlay(self) -> PdfOverlay | None:
         page = self._current_page()
         sel_id = self.canvas.selected_overlay_id
         if page is None or sel_id is None:
@@ -1439,7 +2150,7 @@ class PdfEditorWidget(PdfWorkspaceBase):
         for ov in page.overlays:
             self._validate_single_overlay(ov, page)
 
-    def _validate_single_overlay(self, overlay: PdfTextOverlay, page: PdfPageState) -> str | None:
+    def _validate_single_overlay(self, overlay: PdfOverlay, page: PdfPageState) -> str | None:
         if overlay.id in self._draft_text_overrides:
             err = "Введите текст надписи."
             self._overlay_errors[overlay.id] = err
@@ -1450,7 +2161,7 @@ class PdfEditorWidget(PdfWorkspaceBase):
             err = str(exc)
             self._overlay_errors[overlay.id] = err
             return err
-        fit_err = check_text_overlay_fit(overlay)
+        fit_err = check_overlay_fit(overlay)
         if fit_err is not None:
             self._overlay_errors[overlay.id] = fit_err
             return fit_err
@@ -1463,6 +2174,30 @@ class PdfEditorWidget(PdfWorkspaceBase):
             return
         for page in self.session.pages:
             self._validate_page_overlays(page)
+
+    def _commit_new_overlay(
+        self,
+        ov: PdfOverlay,
+        history_label: str,
+        *,
+        focus_editor: bool = False,
+    ) -> PdfOverlay | None:
+        page = self._current_page()
+        if page is None or self.session is None:
+            return None
+        updated_page = self.session.add_overlay(page.page_id, ov)
+        self._validate_single_overlay(ov, updated_page)
+        self.history.push(self.session.pages, history_label)
+        self.set_tool("select")
+        self.canvas.set_overlays(
+            updated_page.overlays, invalid_ids=set(self._overlay_errors.keys())
+        )
+        self.canvas.select_overlay(ov.id, emit=False)
+        self._sync_ui_state()
+        self.stateChanged.emit()
+        if focus_editor:
+            self._focus_text_editor(ov.id)
+        return ov
 
     def place_text_at(
         self, unrot_x: float, unrot_y: float, *, text: str = "Новый текст"
@@ -1481,7 +2216,7 @@ class PdfEditorWidget(PdfWorkspaceBase):
 
         ov = create_upright_text_overlay(
             page,
-            overlay_id=self.session.next_overlay_id(),
+            overlay_id=self.session.next_overlay_id("txt"),
             display_x_pt=round(bx, 2),
             display_y_pt=round(by, 2),
             display_width_pt=round(box_w, 2),
@@ -1493,18 +2228,229 @@ class PdfEditorWidget(PdfWorkspaceBase):
             align="left",
             opacity=1.0,
         )
-        updated_page = self.session.add_text_overlay(page.page_id, ov)
-        self._validate_single_overlay(ov, updated_page)
-        self.history.push(self.session.pages, "Добавление текста в PDF")
-        self.set_tool("select")
-        self.canvas.set_overlays(
-            updated_page.overlays, invalid_ids=set(self._overlay_errors.keys())
+        return self._commit_new_overlay(ov, "Добавление текста в PDF", focus_editor=True)
+
+    def place_whiteout_rect(
+        self,
+        unrot_x0: float,
+        unrot_y0: float,
+        unrot_x1: float,
+        unrot_y1: float,
+        *,
+        color_hex: str = "#ffffff",
+    ) -> PdfWhiteoutOverlay | None:
+        page = self._current_page()
+        if page is None or self.session is None:
+            return None
+        self._flush_text_history()
+        adapter = page.adapter
+        x0, x1 = min(float(unrot_x0), float(unrot_x1)), max(float(unrot_x0), float(unrot_x1))
+        y0, y1 = min(float(unrot_y0), float(unrot_y1)), max(float(unrot_y0), float(unrot_y1))
+        if (x1 - x0) < 4.0 and (y1 - y0) < 4.0:
+            disp_x, disp_y = adapter.unrotated_to_display_point((x0, y0))
+            disp_w, disp_h = adapter.display_size_pt
+            box_w = min(120.0, max(20.0, disp_w - 8.0))
+            box_h = min(28.0, max(14.0, disp_h - 8.0))
+            bx = max(0.0, min(disp_x, disp_w - box_w))
+            by = max(0.0, min(disp_y, disp_h - box_h))
+            ov = create_upright_whiteout_overlay(
+                page,
+                overlay_id=self.session.next_overlay_id("mask"),
+                display_x_pt=round(bx, 2),
+                display_y_pt=round(by, 2),
+                display_width_pt=round(box_w, 2),
+                display_height_pt=round(box_h, 2),
+                color_hex=color_hex,
+            )
+        else:
+            pw, ph = adapter.unrotated_width_pt, adapter.unrotated_height_pt
+            bw = min(pw, max(10.0, x1 - x0))
+            bh = min(ph, max(8.0, y1 - y0))
+            bx = max(0.0, min(x0, pw - bw))
+            by = max(0.0, min(y0, ph - bh))
+            ov = PdfWhiteoutOverlay(
+                id=self.session.next_overlay_id("mask"),
+                x_pt=round(bx, 2),
+                y_pt=round(by, 2),
+                width_pt=round(bw, 2),
+                height_pt=round(bh, 2),
+                color_hex=color_hex,
+            )
+        return self._commit_new_overlay(ov, "Добавление замазки в PDF")
+
+    def place_stamp_at(
+        self,
+        unrot_x: float,
+        unrot_y: float,
+        *,
+        kind: str | None = None,
+        label: str = "",
+        size_pt: float = 18.0,
+        color_hex: str = "#111827",
+    ) -> PdfStampOverlay | None:
+        page = self._current_page()
+        if page is None or self.session is None:
+            return None
+        self._flush_text_history()
+        use_kind = kind if kind is not None else self._active_stamp_kind
+        custom_text = label
+        if use_kind == "custom" and not custom_text.strip():
+            custom_text = self.custom_stamp_edit.text().strip() or "Согласовано"
+        disp_x, disp_y = page.adapter.unrotated_to_display_point((unrot_x, unrot_y))
+        ov = create_upright_stamp_overlay(
+            page,
+            overlay_id=self.session.next_overlay_id("stamp"),
+            kind=use_kind,
+            display_x_pt=disp_x,
+            display_y_pt=disp_y,
+            size_pt=size_pt,
+            color_hex=color_hex,
+            label=custom_text,
+            font_family="sans-bold",
+            stamp_date=self._date_provider(),
         )
-        self.canvas.select_overlay(ov.id, emit=False)
-        self._sync_ui_state()
-        self.stateChanged.emit()
-        self._focus_text_editor(ov.id)
-        return ov
+        return self._commit_new_overlay(ov, "Добавление штампа в PDF")
+
+    def _on_canvas_ink_completed(self, points_tuple: object) -> None:
+        page = self._current_page()
+        if page is None or self.session is None or not isinstance(points_tuple, tuple):
+            return
+        if not points_tuple:
+            return
+        self._flush_text_history()
+        ov = PdfInkOverlay(
+            id=self.session.next_overlay_id("ink"),
+            strokes_pt=(points_tuple,),
+            stroke_width_pt=2.0,
+            color_hex="#111827",
+            opacity=1.0,
+        )
+        self._commit_new_overlay(ov, "Добавление подписи от руки")
+
+    def place_ink_strokes(
+        self,
+        strokes_px: tuple[tuple[tuple[float, float], ...], ...],
+        *,
+        pad_size: tuple[float, float],
+        color_hex: str = "#111827",
+        stroke_width_pt: float = 2.0,
+        opacity: float = 1.0,
+    ) -> PdfInkOverlay | None:
+        page = self._current_page()
+        if page is None or self.session is None or not strokes_px:
+            return None
+        self._flush_text_history()
+        xs = [pt[0] for stroke in strokes_px for pt in stroke]
+        ys = [pt[1] for stroke in strokes_px for pt in stroke]
+        min_x, max_x = min(xs), max(xs)
+        min_y, max_y = min(ys), max(ys)
+        src_w = max(1.0, max_x - min_x)
+        src_h = max(1.0, max_y - min_y)
+
+        disp_w, disp_h = page.adapter.display_size_pt
+        target_w = min(180.0, max(24.0, disp_w - 20.0))
+        scale = target_w / max(src_w, pad_size[0] * 0.4)
+        target_h = src_h * scale
+        if target_h > disp_h - 20.0:
+            factor = (disp_h - 20.0) / target_h
+            scale *= factor
+            target_h *= factor
+        used_w = max(8.0, src_w * scale)
+        origin_dx = max(0.0, (disp_w - used_w) / 2.0)
+        origin_dy = max(0.0, min(disp_h - max(8.0, target_h) - 10.0, disp_h * 0.62))
+
+        mapped_strokes = []
+        for stroke in strokes_px:
+            pts = []
+            for px, py in stroke:
+                dx = origin_dx + (px - min_x) * scale
+                dy = origin_dy + (py - min_y) * scale
+                ux, uy = page.adapter.display_to_unrotated_point((dx, dy))
+                ux = max(0.0, min(ux, page.adapter.unrotated_width_pt))
+                uy = max(0.0, min(uy, page.adapter.unrotated_height_pt))
+                pts.append((round(ux, 2), round(uy, 2)))
+            mapped_strokes.append(tuple(pts))
+
+        ov = PdfInkOverlay(
+            id=self.session.next_overlay_id("ink"),
+            strokes_pt=tuple(mapped_strokes),
+            stroke_width_pt=float(stroke_width_pt),
+            color_hex=color_hex,
+            opacity=opacity,
+        )
+        return self._commit_new_overlay(ov, "Добавление подписи от руки")
+
+    def open_signature_pad(self) -> PdfInkOverlay | None:
+        if self.session is None or self._current_page() is None:
+            return None
+        dlg = SignaturePadDialog(self)
+        if dlg.exec() != QDialog.DialogCode.Accepted or not dlg.strokes_tuple:
+            return None
+        return self.place_ink_strokes(
+            dlg.strokes_tuple,
+            pad_size=(float(dlg.pad.width()), float(dlg.pad.height())),
+            color_hex=dlg.selected_color,
+            stroke_width_pt=dlg.selected_width,
+        )
+
+    def place_png_signature(
+        self,
+        png_bytes: bytes,
+        img_width: int,
+        img_height: int,
+        *,
+        display_x: float | None = None,
+        display_y: float | None = None,
+        opacity: float = 1.0,
+    ) -> PdfImageOverlay | None:
+        page = self._current_page()
+        if page is None or self.session is None:
+            return None
+        self._flush_text_history()
+        disp_w, disp_h = page.adapter.display_size_pt
+        aspect = float(img_width) / max(1.0, float(img_height))
+        box_w = min(160.0, max(24.0, disp_w - 16.0))
+        box_h = box_w / aspect
+        if box_h > disp_h - 16.0:
+            box_h = max(16.0, disp_h - 16.0)
+            box_w = box_h * aspect
+        bx = (disp_w - box_w) / 2.0 if display_x is None else float(display_x)
+        by = (
+            max(0.0, min(disp_h - box_h - 12.0, disp_h * 0.65))
+            if display_y is None
+            else float(display_y)
+        )
+        bx = max(0.0, min(bx, disp_w - box_w))
+        by = max(0.0, min(by, disp_h - box_h))
+        ov = create_upright_image_overlay(
+            page,
+            overlay_id=self.session.next_overlay_id("sigimg"),
+            display_x_pt=round(bx, 2),
+            display_y_pt=round(by, 2),
+            display_width_pt=round(box_w, 2),
+            display_height_pt=round(box_h, 2),
+            png_bytes=png_bytes,
+            opacity=opacity,
+        )
+        return self._commit_new_overlay(ov, "Вставка PNG-подписи в PDF")
+
+    def open_png_signature_dialog(self) -> PdfImageOverlay | None:
+        if self.host is None or self.session is None or self._current_page() is None:
+            return None
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Выбрать скан подписи (PNG)",
+            "",
+            "Изображения PNG (*.png);;Все файлы (*)",
+        )
+        if not path:
+            return None
+        try:
+            png_bytes, img_w, img_h = load_png_signature_bytes(path)
+        except ValueError as exc:
+            self.host.show_error(str(exc))
+            return None
+        return self.place_png_signature(png_bytes, img_w, img_h)
 
     def rotate_current_page(self) -> None:
         page = self._current_page()
@@ -1528,14 +2474,14 @@ class PdfEditorWidget(PdfWorkspaceBase):
         self._sync_text_inspector()
 
     def _on_overlay_moved_or_resized(
-        self, overlay_id: str, updated_overlay: PdfTextOverlay, label: str
+        self, overlay_id: str, updated_overlay: PdfOverlay, label: str
     ) -> None:
         page = self._current_page()
         if page is None or self.session is None:
             return
         self._flush_text_history()
         try:
-            updated_page = self.session.update_text_overlay(page.page_id, updated_overlay)
+            updated_page = self.session.update_overlay(page.page_id, updated_overlay)
         except (KeyError, ValueError) as exc:
             self._overlay_errors[overlay_id] = str(exc)
             self._sync_ui_state()
@@ -1556,16 +2502,26 @@ class PdfEditorWidget(PdfWorkspaceBase):
         page = self._current_page()
         if ov is None or page is None or self.session is None:
             return
+        if not isinstance(ov, (PdfTextOverlay, PdfStampOverlay)):
+            return
         new_text = self.text_edit.toPlainText()
         if not new_text.strip():
             self._draft_text_overrides[ov.id] = new_text
-            self._overlay_errors[ov.id] = "Введите текст надписи."
+            self._overlay_errors[ov.id] = (
+                "Введите текст штампа."
+                if isinstance(ov, PdfStampOverlay)
+                else "Введите текст надписи."
+            )
             self.canvas.set_overlays(page.overlays, invalid_ids=set(self._overlay_errors.keys()))
             self._sync_status_and_errors()
             self.stateChanged.emit()
             return
         self._draft_text_overrides.pop(ov.id, None)
-        updated = replace(ov, text=new_text)
+        updated: PdfOverlay = (
+            replace(ov, text=new_text)
+            if isinstance(ov, PdfTextOverlay)
+            else replace(ov, label=new_text)
+        )
         updated_page = replace(
             page,
             overlays=tuple(updated if item.id == ov.id else item for item in page.overlays),
@@ -1595,7 +2551,7 @@ class PdfEditorWidget(PdfWorkspaceBase):
             self._text_dirty_for_history = False
             return
         self._text_dirty_for_history = False
-        self.history.push(self.session.pages, "Редактирование текста в PDF")
+        self.history.push(self.session.pages, "Редактирование элемента в PDF")
         self.stateChanged.emit()
 
     def _on_style_edited(self) -> None:
@@ -1606,20 +2562,43 @@ class PdfEditorWidget(PdfWorkspaceBase):
         if ov is None or page is None or self.session is None:
             return
         self._flush_text_history()
-        updated = replace(
-            ov,
-            font_family=self.font_combo.currentData(),
-            align=self.align_combo.currentData(),
-            font_size_pt=float(self.size_spin.value()),
-            opacity=float(self.opacity_spin.value()) / 100.0,
-        )
+        opacity = float(self.opacity_spin.value()) / 100.0
+        if isinstance(ov, PdfTextOverlay):
+            updated: PdfOverlay = replace(
+                ov,
+                font_family=self.font_combo.currentData(),
+                align=self.align_combo.currentData(),
+                font_size_pt=float(self.size_spin.value()),
+                opacity=opacity,
+            )
+            label = "Стиль текста в PDF"
+        elif isinstance(ov, PdfStampOverlay):
+            updated = replace(
+                ov,
+                font_family=self.font_combo.currentData(),
+                size_pt=float(self.size_spin.value()),
+                opacity=opacity,
+            )
+            label = "Стиль штампа в PDF"
+        elif isinstance(ov, PdfInkOverlay):
+            updated = replace(
+                ov,
+                stroke_width_pt=float(self.stroke_width_spin.value()),
+                opacity=opacity,
+            )
+            label = "Стиль подписи в PDF"
+        elif isinstance(ov, PdfImageOverlay):
+            updated = replace(ov, opacity=opacity)
+            label = "Прозрачность PNG-подписи в PDF"
+        else:
+            return
         updated_page = replace(
             page,
             overlays=tuple(updated if item.id == ov.id else item for item in page.overlays),
         )
         self._replace_page_in_session(updated_page)
         self._validate_single_overlay(updated, updated_page)
-        self.history.push(self.session.pages, "Стиль текста в PDF")
+        self.history.push(self.session.pages, label)
         self.canvas.set_overlays(
             updated_page.overlays, invalid_ids=set(self._overlay_errors.keys())
         )
@@ -1628,9 +2607,9 @@ class PdfEditorWidget(PdfWorkspaceBase):
 
     def _pick_color(self) -> None:
         ov = self._selected_overlay()
-        if ov is None:
+        if ov is None or isinstance(ov, PdfImageOverlay):
             return
-        picked = QColorDialog.getColor(QColor(ov.color_hex), self, "Цвет текста")
+        picked = QColorDialog.getColor(QColor(ov.color_hex), self, "Цвет элемента")
         if picked.isValid():
             self.set_overlay_color(picked.name())
 
@@ -1638,6 +2617,8 @@ class PdfEditorWidget(PdfWorkspaceBase):
         ov = self._selected_overlay()
         page = self._current_page()
         if ov is None or page is None or self.session is None:
+            return
+        if isinstance(ov, PdfImageOverlay):
             return
         self._flush_text_history()
         updated = replace(ov, color_hex=hex_color)
@@ -1647,7 +2628,7 @@ class PdfEditorWidget(PdfWorkspaceBase):
         )
         self._replace_page_in_session(updated_page)
         self._validate_single_overlay(updated, updated_page)
-        self.history.push(self.session.pages, "Цвет текста в PDF")
+        self.history.push(self.session.pages, "Цвет элемента в PDF")
         self.canvas.set_overlays(
             updated_page.overlays, invalid_ids=set(self._overlay_errors.keys())
         )
@@ -1666,10 +2647,10 @@ class PdfEditorWidget(PdfWorkspaceBase):
         self._draft_text_overrides.pop(overlay_id, None)
         self._overlay_errors.pop(overlay_id, None)
         try:
-            updated_page = self.session.remove_text_overlay(page.page_id, overlay_id)
+            updated_page = self.session.remove_overlay(page.page_id, overlay_id)
         except KeyError:
             return
-        self.history.push(self.session.pages, "Удаление текста из PDF")
+        self.history.push(self.session.pages, "Удаление элемента из PDF")
         self.canvas.select_overlay(None, emit=False)
         self.canvas.set_overlays(
             updated_page.overlays, invalid_ids=set(self._overlay_errors.keys())
@@ -1715,18 +2696,22 @@ class PdfEditorWidget(PdfWorkspaceBase):
         self._syncing = True
         try:
             ov = self._selected_overlay()
-            enabled = ov is not None
-            for widget in (
-                self.text_edit,
-                self.font_combo,
-                self.align_combo,
-                self.size_spin,
-                self.opacity_spin,
-                self.color_button,
-                self.delete_button,
-            ):
-                widget.setEnabled(enabled)
-            if ov is not None:
+            is_text = isinstance(ov, PdfTextOverlay)
+            is_stamp = isinstance(ov, PdfStampOverlay)
+            is_whiteout = isinstance(ov, PdfWhiteoutOverlay)
+            is_ink = isinstance(ov, PdfInkOverlay)
+            is_image = isinstance(ov, PdfImageOverlay)
+
+            self.text_edit.setEnabled(is_text or is_stamp)
+            self.font_combo.setEnabled(is_text or is_stamp)
+            self.align_combo.setEnabled(is_text)
+            self.size_spin.setEnabled(is_text or is_stamp)
+            self.stroke_width_spin.setEnabled(is_ink)
+            self.opacity_spin.setEnabled(is_text or is_stamp or is_ink or is_image)
+            self.color_button.setEnabled(is_text or is_stamp or is_whiteout or is_ink)
+            self.delete_button.setEnabled(ov is not None)
+
+            if is_text:
                 shown_text = self._draft_text_overrides.get(ov.id, ov.text)
                 if self.text_edit.toPlainText() != shown_text:
                     self.text_edit.setPlainText(shown_text)
@@ -1735,6 +2720,27 @@ class PdfEditorWidget(PdfWorkspaceBase):
                 self.size_spin.setValue(ov.font_size_pt)
                 self.opacity_spin.setValue(round(ov.opacity * 100.0))
                 self.color_button.setText(ov.color_hex)
+            elif is_stamp:
+                shown_text = self._draft_text_overrides.get(ov.id, ov.label)
+                if self.text_edit.toPlainText() != shown_text:
+                    self.text_edit.setPlainText(shown_text)
+                self.font_combo.setCurrentIndex(max(0, self.font_combo.findData(ov.font_family)))
+                self.size_spin.setValue(ov.size_pt)
+                self.opacity_spin.setValue(round(ov.opacity * 100.0))
+                self.color_button.setText(ov.color_hex)
+            elif is_whiteout:
+                self.text_edit.clear()
+                self.opacity_spin.setValue(100.0)
+                self.color_button.setText(ov.color_hex)
+            elif is_ink:
+                self.text_edit.clear()
+                self.stroke_width_spin.setValue(ov.stroke_width_pt)
+                self.opacity_spin.setValue(round(ov.opacity * 100.0))
+                self.color_button.setText(ov.color_hex)
+            elif is_image:
+                self.text_edit.clear()
+                self.opacity_spin.setValue(round(ov.opacity * 100.0))
+                self.color_button.setText("#111827")
             else:
                 self.text_edit.clear()
                 self.color_button.setText("#111827")
@@ -1756,7 +2762,7 @@ class PdfEditorWidget(PdfWorkspaceBase):
         if self.session is None:
             self.limitations_label.hide()
             self.status_label.setText(
-                "Откройте локальный PDF-документ для просмотра или добавления текста."
+                "Откройте локальный PDF-документ для просмотра или добавления элементов."
             )
             set_widget_property(self.status_label, "status", "muted")
             return
@@ -1774,8 +2780,13 @@ class PdfEditorWidget(PdfWorkspaceBase):
         else:
             total_overlays = sum(len(pg.overlays) for pg in self.session.pages)
             src_name = self.session.sources[0].path.name
+            extra_note = (
+                " (старые PNG-шаги истории освобождены по лимиту памяти)"
+                if self.history.evicted_by_bytes
+                else ""
+            )
             self.status_label.setText(
-                f"✓ Документ: {src_name} · страниц: {self.session.page_count} · текстовых блоков: {total_overlays}."
+                f"✓ Документ: {src_name} · страниц: {self.session.page_count} · элементов: {total_overlays}{extra_note}."
             )
             set_widget_property(self.status_label, "status", "ok")
 
@@ -1791,10 +2802,23 @@ class PdfEditorWidget(PdfWorkspaceBase):
                 self.open_exported_button.setToolTip(f"Открыть {self.last_exported_path.name}")
 
     def _sync_ui_state(self) -> None:
-        has_session = self.session is not None
-        self.rotate_page_button.setEnabled(has_session and self.current_page_id is not None)
-        self.select_tool_button.setEnabled(has_session)
-        self.text_tool_button.setEnabled(has_session)
+        has_session = self.session is not None and self.current_page_id is not None
+        self.rotate_page_button.setEnabled(has_session)
+        for btn in (
+            self.select_tool_button,
+            self.text_tool_button,
+            self.whiteout_tool_button,
+            self.stamp_tool_button,
+            self.ink_tool_button,
+            self.stamp_check_button,
+            self.stamp_cross_button,
+            self.stamp_date_button,
+            self.custom_stamp_edit,
+            self.stamp_custom_button,
+            self.signature_pad_button,
+            self.insert_png_signature_button,
+        ):
+            btn.setEnabled(has_session)
         self._sync_text_inspector()
         self._sync_status_and_errors()
 

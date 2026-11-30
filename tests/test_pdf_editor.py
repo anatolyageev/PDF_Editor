@@ -8,21 +8,33 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import date
+from io import BytesIO
 from pathlib import Path
 
 import numpy as np
 import pymupdf
 import pytest
+from PIL import Image
 
 from cardprint.export import OriginalGuard, OriginalOverwriteError, SourceChangedError
 from cardprint.geometry import ViewTransform
 from cardprint.pdf_editor import (
     PdfDocumentSession,
+    PdfImageOverlay,
+    PdfInkOverlay,
     PdfPageCoordinateAdapter,
+    PdfStampOverlay,
     PdfTextOverlay,
+    PdfWhiteoutOverlay,
     RenderResult,
+    create_upright_image_overlay,
+    create_upright_stamp_overlay,
     create_upright_text_overlay,
+    create_upright_whiteout_overlay,
     export_edited_pdf,
+    load_png_signature_bytes,
+    ordered_page_overlays,
 )
 from cardprint.pdf_worker import PdfWorkerClient, RequestCancelledError
 
@@ -579,3 +591,335 @@ def test_overlay_only_export_preserves_links_widgets_annots_outlines_attachments
         assert check.get_toc() == [[1, "Раздел 1", 1], [1, "Раздел 2", 2]]
         assert check.embfile_names() == ["readme.txt"]
         assert check.embfile_get("readme.txt") == b"attachment-payload"
+
+
+def _make_transparent_png_bytes(width: int = 80, height: int = 30) -> bytes:
+    img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    for y in range(6, height - 6):
+        for x in range(8, width // 2):
+            img.putpixel((x, y), (220, 20, 20, 255))
+    with BytesIO() as buf:
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+
+
+def test_whiteout_masks_visually_keeps_extractable_text_and_stacks_beneath_foreground(tmp_path):
+    src = tmp_path / "whiteout_src.pdf"
+    d = pymupdf.open()
+    p = d.new_page(width=400, height=300)
+    p.insert_text((50, 70), "SECRET UNDERLYING LINE", fontsize=14, color=(0, 0, 0))
+    p.insert_text((50, 170), "ANOTHER SECRET LINE", fontsize=14, color=(0, 0, 0))
+    d.save(src)
+    d.close()
+
+    guard = OriginalGuard()
+    worker = PdfWorkerClient()
+    out = tmp_path / "whiteout_out.pdf"
+    try:
+        session = PdfDocumentSession.open(src, worker=worker, original_guard=guard)
+        page_id = session.pages[0].page_id
+
+        # Add foreground text BEFORE whiteout overlapping it: whiteout must still render beneath text.
+        fg_text = PdfTextOverlay(
+            id="fg-txt",
+            x_pt=50,
+            y_pt=82,
+            width_pt=240,
+            height_pt=36,
+            text="ПОВЕРХ ЗАМАЗКИ",
+            font_family="sans-bold",
+            font_size_pt=13,
+            color_hex="#111827",
+        )
+        whiteout_main = PdfWhiteoutOverlay(
+            id="mask-1",
+            x_pt=40,
+            y_pt=48,
+            width_pt=260,
+            height_pt=72,
+            color_hex="#ffffff",
+        )
+        whiteout_tinted = PdfWhiteoutOverlay(
+            id="mask-2",
+            x_pt=40,
+            y_pt=148,
+            width_pt=260,
+            height_pt=36,
+            color_hex="#fef3c7",
+        )
+        session.add_overlay(page_id, fg_text)
+        session.add_overlay(page_id, whiteout_main)
+        session.add_overlay(page_id, whiteout_tinted)
+
+        ordered = ordered_page_overlays(session.get_page(page_id).overlays)
+        assert [ov.id for ov in ordered] == ["mask-1", "mask-2", "fg-txt"]
+
+        export_edited_pdf(session, out, worker=worker, original_guard=guard)
+    finally:
+        worker.shutdown()
+
+    with pymupdf.open(out) as check:
+        extracted = check[0].get_text()
+        assert "SECRET UNDERLYING LINE" in extracted
+        assert "ANOTHER SECRET LINE" in extracted
+        assert "ПОВЕРХ ЗАМАЗКИ" in extracted
+
+        pix = check[0].get_pixmap(matrix=pymupdf.Matrix(1, 1), alpha=False)
+        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+        # Upper part of mask-1 covers original black text (50..260, y~54..76) completely with pure white.
+        assert int(arr[54:76, 48:260].min()) == 255
+        # Foreground text below y=82 still has dark ink rendered cleanly on top of mask-1.
+        assert int(arr[84:112, 50:220].min()) < 80
+        # Custom-tinted whiteout covers line 2 cleanly with #fef3c7 (254, 243, 199).
+        assert tuple(int(c) for c in arr[165, 100]) == pytest.approx((254, 243, 199), abs=2)
+
+
+def test_quick_stamps_date_stability_and_unsupported_glyph_error(tmp_path):
+    src = tmp_path / "stamps_src.pdf"
+    _make_vector_pdf(src, pages=1)
+
+    guard = OriginalGuard()
+    worker = PdfWorkerClient()
+    out = tmp_path / "stamps_out.pdf"
+    try:
+        session = PdfDocumentSession.open(src, worker=worker, original_guard=guard)
+        page = session.pages[0]
+
+        st_check = create_upright_stamp_overlay(
+            page, overlay_id="st-check", kind="check", display_x_pt=50, display_y_pt=120
+        )
+        st_cross = create_upright_stamp_overlay(
+            page,
+            overlay_id="st-cross",
+            kind="cross",
+            display_x_pt=120,
+            display_y_pt=120,
+            color_hex="#dc2626",
+        )
+        st_date = create_upright_stamp_overlay(
+            page,
+            overlay_id="st-date",
+            kind="date",
+            display_x_pt=180,
+            display_y_pt=120,
+            stamp_date=date(2026, 11, 27),
+        )
+        st_custom = create_upright_stamp_overlay(
+            page,
+            overlay_id="st-custom",
+            kind="custom",
+            display_x_pt=50,
+            display_y_pt=180,
+            label="Согласовано",
+            size_pt=16.0,
+        )
+        assert st_date.label == "27.11.2026"
+
+        for st in (st_check, st_cross, st_date, st_custom):
+            session.add_overlay(page.page_id, st)
+
+        # Unsupported glyph in serif stamp must be rejected cleanly without mutating session.
+        with pytest.raises(ValueError, match="не содержит символы"):
+            session.add_overlay(
+                page.page_id,
+                PdfStampOverlay(
+                    id="bad-stamp",
+                    kind="check",
+                    x_pt=50,
+                    y_pt=240,
+                    font_family="serif",
+                ),
+            )
+        assert len(session.get_page(page.page_id).overlays) == 4
+
+        export_edited_pdf(session, out, worker=worker, original_guard=guard)
+        # Stored label stays fixed to the creation date.
+        assert st_date.label == "27.11.2026"
+    finally:
+        worker.shutdown()
+
+    with pymupdf.open(out) as check:
+        txt = check[0].get_text()
+        assert "✓" in txt
+        assert "✕" in txt
+        assert "27.11.2026" in txt
+        assert "Согласовано" in txt
+        font_names = [f[3] for f in check[0].get_fonts()]
+        assert any("+" in name and "DejaVu" in name for name in font_names)
+
+
+def test_ink_and_transparent_png_signatures_and_error_handling(tmp_path):
+    src = tmp_path / "sig_src.pdf"
+    d = pymupdf.open()
+    p = d.new_page(width=400, height=300)
+    sh = p.new_shape()
+    sh.draw_rect(pymupdf.Rect(40, 120, 320, 240))
+    sh.finish(fill=(1.0, 1.0, 0.0), color=None)
+    sh.commit()
+    d.save(src)
+    d.close()
+
+    png_bytes = _make_transparent_png_bytes(80, 30)
+    png_file = tmp_path / "sig.png"
+    png_file.write_bytes(png_bytes)
+    bad_png = tmp_path / "not_a_png.png"
+    bad_png.write_bytes(b"NOTPNGDATA")
+
+    loaded_bytes, img_w, img_h = load_png_signature_bytes(png_file)
+    assert loaded_bytes == png_bytes and (img_w, img_h) == (80, 30)
+    with pytest.raises(ValueError, match="PNG"):
+        load_png_signature_bytes(bad_png)
+
+    raw_stroke = ((60.0, 60.0), (85.0, 42.0), (110.0, 74.0), (145.0, 50.0))
+    ink = PdfInkOverlay(
+        id="ink-1",
+        strokes_pt=(raw_stroke, ((160.0, 62.0),)),
+        stroke_width_pt=3.0,
+        color_hex="#1d4ed8",
+    )
+    assert ink.strokes_pt[0] == raw_stroke  # Zero smoothing: exact vertices preserved.
+    moved_ink = ink.translated(10.0, 15.0)
+    assert moved_ink.raw_bounds_pt == pytest.approx(
+        (70.0, 57.0, 170.0, 89.0),
+        abs=1e-6,
+    )
+    scaled_ink = ink.scaled_to_rect(60.0, 40.0, 200.0, 64.0)
+    assert scaled_ink.raw_bounds_pt == pytest.approx((60.0, 40.0, 260.0, 104.0), abs=0.05)
+
+    guard = OriginalGuard()
+    worker = PdfWorkerClient()
+    out = tmp_path / "sig_out.pdf"
+    try:
+        session = PdfDocumentSession.open(src, worker=worker, original_guard=guard)
+        page = session.pages[0]
+
+        with pytest.raises(ValueError, match="выходит за пределы страницы"):
+            session.add_overlay(page.page_id, ink.translated(500.0, 0.0))
+
+        session.add_overlay(page.page_id, ink)
+        sig_img = PdfImageOverlay(
+            id="img-1",
+            x_pt=80.0,
+            y_pt=140.0,
+            width_pt=120.0,
+            height_pt=45.0,
+            png_bytes=loaded_bytes,
+            opacity=0.85,
+        )
+        session.add_overlay(page.page_id, sig_img)
+        export_edited_pdf(session, out, worker=worker, original_guard=guard)
+    finally:
+        worker.shutdown()
+
+    with pymupdf.open(out) as check:
+        assert len(check[0].get_drawings()) >= 2
+        assert len(check[0].get_images()) >= 1
+        pix = check[0].get_pixmap(matrix=pymupdf.Matrix(1, 1), alpha=False)
+        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+        # Ink stroke drew blue ink inside y=40..80, x=55..150.
+        blue_mask = (arr[40:80, 55:150, 2] > 170) & (arr[40:80, 55:150, 0] < 80)
+        assert int(blue_mask.sum()) > 30
+        # Inside PNG box (x=80..200, y=140..185) over yellow bg:
+        # Left opaque stroke (around x=105, y=162) is reddish; transparent border stays yellow!
+        assert arr[162, 105, 0] > 180 and arr[162, 105, 1] < 80
+        assert tuple(int(c) for c in arr[142, 185]) == pytest.approx((255, 255, 0), abs=2)
+
+
+def test_t12_overlays_under_rotated_0_90_180_270_nonzero_cropbox(tmp_path):
+    src = tmp_path / "rot_crop_t12.pdf"
+    d = pymupdf.open()
+    for rot in (0, 90, 180, 270):
+        p = d.new_page(width=400, height=600)
+        p.set_mediabox(pymupdf.Rect(20, 30, 420, 630))
+        p.set_cropbox(pymupdf.Rect(70, 80, 370, 560))
+        p.set_rotation(rot)
+    d.save(src)
+    d.close()
+
+    png_bytes = _make_transparent_png_bytes(60, 30)
+    guard = OriginalGuard()
+    worker = PdfWorkerClient()
+    out = tmp_path / "rot_crop_t12_out.pdf"
+    expected_rects: list[tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...]]] = []
+    try:
+        session = PdfDocumentSession.open(src, worker=worker, original_guard=guard)
+        for idx, page in enumerate(session.pages):
+            mask = create_upright_whiteout_overlay(
+                page,
+                overlay_id=f"m-{idx}",
+                display_x_pt=20.0,
+                display_y_pt=25.0,
+                display_width_pt=80.0,
+                display_height_pt=30.0,
+                color_hex="#dc2626",
+            )
+            p_start = page.adapter.display_to_unrotated_point((20.0, 80.0))
+            p_end = page.adapter.display_to_unrotated_point((100.0, 80.0))
+            ink = PdfInkOverlay(
+                id=f"i-{idx}",
+                strokes_pt=((p_start, p_end),),
+                stroke_width_pt=4.0,
+                color_hex="#16a34a",
+            )
+            sig = create_upright_image_overlay(
+                page,
+                overlay_id=f"img-{idx}",
+                display_x_pt=20.0,
+                display_y_pt=120.0,
+                display_width_pt=80.0,
+                display_height_pt=40.0,
+                png_bytes=png_bytes,
+            )
+            stamp = create_upright_stamp_overlay(
+                page,
+                overlay_id=f"st-{idx}",
+                kind="check",
+                display_x_pt=130.0,
+                display_y_pt=25.0,
+                size_pt=18.0,
+                color_hex="#1d4ed8",
+            )
+            for ov in (mask, ink, sig, stamp):
+                session.add_overlay(page.page_id, ov)
+            expected_rects.append(
+                (
+                    (20.0, 25.0, 100.0, 55.0),
+                    (20.0, 78.0, 100.0, 82.0),
+                    (20.0, 120.0, 100.0, 160.0),
+                )
+            )
+        export_edited_pdf(session, out, worker=worker, original_guard=guard)
+    finally:
+        worker.shutdown()
+
+    with pymupdf.open(out) as check:
+        assert check.page_count == 4
+        for idx, page in enumerate(check):
+            assert "✓" in page.get_text()
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(1, 1), alpha=False)
+            arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+
+            def _mask_bbox(mask_arr):
+                ys, xs = np.where(mask_arr)
+                assert len(xs) > 0
+                return (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))
+
+            red_mask = (arr[:, :, 0] > 180) & (arr[:, :, 1] < 80) & (arr[:, :, 2] < 80)
+            green_mask = (arr[:, :, 1] > 120) & (arr[:, :, 0] < 80) & (arr[:, :, 2] < 100)
+            exp_mask, exp_ink, exp_img = expected_rects[idx]
+            # Red pixels come from mask (#dc2626) at y=25..55 AND opaque part of PNG inside y=120..160.
+            rb = _mask_bbox(red_mask[:70, :])
+            gb = _mask_bbox(green_mask)
+            ib = _mask_bbox(red_mask[110:, :])
+            ib = (ib[0], ib[1] + 110, ib[2], ib[3] + 110)
+
+            assert rb[0] == pytest.approx(exp_mask[0], abs=2)
+            assert rb[1] == pytest.approx(exp_mask[1], abs=2)
+            assert rb[2] == pytest.approx(exp_mask[2] - 1, abs=2)
+            assert rb[3] == pytest.approx(exp_mask[3] - 1, abs=2)
+
+            assert gb[0] == pytest.approx(exp_ink[0], abs=2)
+            assert gb[1] == pytest.approx(exp_ink[1], abs=2)
+
+            assert exp_img[0] <= ib[0] and ib[2] <= exp_img[2]
+            assert exp_img[1] <= ib[1] and ib[3] <= exp_img[3]

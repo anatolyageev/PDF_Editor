@@ -2874,3 +2874,317 @@ def test_pdf_editor_ui_stale_results_document_replacement_mode_switch_and_save_c
 
     window._discard_confirmed = True
     window.close()
+
+
+def test_pdf_editor_ui_whiteout_and_stamps_selection_move_resize_undo_and_export(
+    qtbot, tmp_path, monkeypatch
+):
+    from datetime import date
+
+    from cardprint.pdf_editor import PdfStampOverlay, PdfWhiteoutOverlay
+
+    errors: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: errors.append(a[-1]))
+
+    src_pdf = tmp_path / "whiteout_stamps_src.pdf"
+    d = pymupdf.open()
+    p = d.new_page(width=595, height=842)
+    p.insert_text((50, 72), "HIDDEN UNDERLYING DATA", fontsize=14, color=(0, 0, 0))
+    d.save(src_pdf)
+    d.close()
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.show()
+    qtbot.waitExposed(window)
+    assert window.set_mode(MODE_PDF)
+    pdf_ws = window.pdf_workspace
+    pdf_ws.resize(1100, 760)
+    QApplication.processEvents()
+
+    # Check honest Russian disclosures for visual-only whiteout and visual signatures.
+    assert "не удаляет данные" in pdf_ws.whiteout_notice_label.text()
+    assert "не является цифровой" in pdf_ws.signature_notice_label.text()
+    assert "не сохраняются автоматически" in pdf_ws.signature_notice_label.text()
+
+    assert pdf_ws.open_pdf(src_pdf, force=True)
+    qtbot.waitUntil(
+        lambda: (
+            pdf_ws.session is not None
+            and pdf_ws.canvas._pixmap_item is not None
+            and not window.tasks
+        ),
+        timeout=20000,
+    )
+
+    # 1. Place foreground text over the lower part of the target area BEFORE adding whiteout.
+    fg_txt = pdf_ws.place_text_at(50.0, 92.0, text="ПОВЕРХ ЗАМАЗКИ")
+    assert fg_txt is not None
+
+    # 2. Activate «Замазка» and drag a rubber-band rectangle across (40, 48)..(280, 130).
+    qtbot.mouseClick(pdf_ws.whiteout_tool_button, Qt.MouseButton.LeftButton)
+    assert pdf_ws.canvas.tool_mode == "whiteout"
+    start_vp = pdf_ws.canvas.mapFromScene(QPointF(40.0, 48.0))
+    end_vp = pdf_ws.canvas.mapFromScene(QPointF(280.0, 130.0))
+    qtbot.mousePress(pdf_ws.canvas.viewport(), Qt.MouseButton.LeftButton, pos=start_vp)
+    qtbot.mouseMove(pdf_ws.canvas.viewport(), end_vp)
+    assert pdf_ws.canvas.is_dragging
+    qtbot.mouseRelease(pdf_ws.canvas.viewport(), Qt.MouseButton.LeftButton, pos=end_vp)
+
+    assert pdf_ws.canvas.tool_mode == "select"
+    overlays = pdf_ws._current_page().overlays
+    whiteouts = [ov for ov in overlays if isinstance(ov, PdfWhiteoutOverlay)]
+    assert len(whiteouts) == 1
+    mask = whiteouts[0]
+    assert pdf_ws.canvas.selected_overlay_id == mask.id
+    # Whiteout scene item stays below foreground text item.
+    assert (
+        pdf_ws.canvas.overlay_items[mask.id].zValue()
+        < pdf_ws.canvas.overlay_items[fg_txt.id].zValue()
+    )
+
+    # Move and resize whiteout cleanly via resize handle, then Undo/Redo/Delete/Undo.
+    handle_vp = pdf_ws.canvas.overlay_resize_handle_viewport_pos(mask.id)
+    assert handle_vp is not None
+    h_pt = handle_vp.toPoint()
+    qtbot.mousePress(pdf_ws.canvas.viewport(), Qt.MouseButton.LeftButton, pos=h_pt)
+    qtbot.mouseMove(pdf_ws.canvas.viewport(), h_pt + QPoint(24, 16))
+    qtbot.mouseRelease(
+        pdf_ws.canvas.viewport(), Qt.MouseButton.LeftButton, pos=h_pt + QPoint(24, 16)
+    )
+    resized_mask = next(
+        ov for ov in pdf_ws._current_page().overlays if isinstance(ov, PdfWhiteoutOverlay)
+    )
+    assert resized_mask.width_pt > mask.width_pt
+
+    qtbot.keyClick(pdf_ws.canvas, Qt.Key.Key_Delete)
+    assert not any(isinstance(ov, PdfWhiteoutOverlay) for ov in pdf_ws._current_page().overlays)
+    pdf_ws.undo()
+    assert any(isinstance(ov, PdfWhiteoutOverlay) for ov in pdf_ws._current_page().overlays)
+
+    # 3. Quick stamps: ✓, ✕, frozen date (27.11.2026), and custom Cyrillic stamp.
+    current_day = date(2026, 11, 27)
+    pdf_ws._date_provider = lambda: current_day
+
+    for btn, click_pt in (
+        (pdf_ws.stamp_check_button, QPointF(60.0, 200.0)),
+        (pdf_ws.stamp_cross_button, QPointF(140.0, 200.0)),
+        (pdf_ws.stamp_date_button, QPointF(220.0, 200.0)),
+    ):
+        qtbot.mouseClick(btn, Qt.MouseButton.LeftButton)
+        assert pdf_ws.canvas.tool_mode == "stamp"
+        qtbot.mouseClick(
+            pdf_ws.canvas.viewport(),
+            Qt.MouseButton.LeftButton,
+            pos=pdf_ws.canvas.mapFromScene(click_pt),
+        )
+
+    pdf_ws.custom_stamp_edit.setText("Утверждено")
+    qtbot.mouseClick(pdf_ws.stamp_custom_button, Qt.MouseButton.LeftButton)
+    qtbot.mouseClick(
+        pdf_ws.canvas.viewport(),
+        Qt.MouseButton.LeftButton,
+        pos=pdf_ws.canvas.mapFromScene(QPointF(60.0, 260.0)),
+    )
+
+    current_day = date(2026, 11, 28)
+    stamps = [ov for ov in pdf_ws._current_page().overlays if isinstance(ov, PdfStampOverlay)]
+    assert [st.label for st in stamps] == ["✓", "✕", "27.11.2026", "Утверждено"]
+
+    # Export and verify whiteout visual masking, extractable underlying text, and stamps.
+    out_pdf = tmp_path / "whiteout_stamps_out.pdf"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(out_pdf), ""))
+    assert pdf_ws.save_document()
+    qtbot.waitUntil(lambda: out_pdf.exists() and not window.tasks, timeout=20000)
+    assert not errors
+
+    with pymupdf.open(out_pdf) as check:
+        extracted = check[0].get_text()
+        assert "HIDDEN UNDERLYING DATA" in extracted
+        assert "ПОВЕРХ ЗАМАЗКИ" in extracted
+        assert "✓" in extracted
+        assert "✕" in extracted
+        assert "27.11.2026" in extracted
+        assert "Утверждено" in extracted
+
+        pix = check[0].get_pixmap(matrix=pymupdf.Matrix(1, 1), alpha=False)
+        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+        # Underlying black text around y=56..76 is visually covered by whiteout (min RGB == 255).
+        assert int(arr[56:76, 48:230].min()) == 255
+        # Foreground text below y=92 renders dark ink ON TOP of the whiteout box.
+        assert int(arr[94:125, 50:220].min()) < 80
+
+    window.close()
+    qtbot.waitUntil(lambda: window._closed, timeout=10000)
+
+
+def test_pdf_editor_ui_ink_signature_pad_png_signature_and_history_byte_budget(
+    qtbot, tmp_path, monkeypatch
+):
+    from io import BytesIO
+
+    from cardprint.pdf_editor import PdfImageOverlay, PdfInkOverlay, PdfPageCoordinateAdapter
+    from cardprint.pdf_worker import PdfPageGeometryInfo
+    from cardprint.ui.pdf_view import PdfPageState, PdfUndoStack, SignaturePadDialog
+
+    errors: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: errors.append(a[-1]))
+
+    # 1. Artificial PDF with yellow background region at y=400..540 to prove PNG transparency.
+    src_pdf = tmp_path / "sig_ui_src.pdf"
+    d = pymupdf.open()
+    p = d.new_page(width=595, height=842)
+    sh = p.new_shape()
+    sh.draw_rect(pymupdf.Rect(60, 400, 460, 560))
+    sh.finish(fill=(1.0, 1.0, 0.0), color=None)
+    sh.commit()
+    d.save(src_pdf)
+    d.close()
+
+    # Artificial transparent RGBA PNG signature (opaque navy stroke band + transparent exterior).
+    png_img = Image.new("RGBA", (120, 40), (0, 0, 0, 0))
+    for y in range(12, 28):
+        for x in range(15, 70):
+            png_img.putpixel((x, y), (30, 58, 138, 255))
+    with BytesIO() as buf:
+        png_img.save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+    png_path = tmp_path / "user_sig.png"
+    png_path.write_bytes(png_bytes)
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.show()
+    qtbot.waitExposed(window)
+    assert window.set_mode(MODE_PDF)
+    pdf_ws = window.pdf_workspace
+    pdf_ws.resize(1100, 760)
+    QApplication.processEvents()
+
+    assert pdf_ws.open_pdf(src_pdf, force=True)
+    qtbot.waitUntil(
+        lambda: (
+            pdf_ws.session is not None
+            and pdf_ws.canvas._pixmap_item is not None
+            and not window.tasks
+        ),
+        timeout=20000,
+    )
+
+    # 2. Draw raw ink signature directly on canvas (zero smoothing, multiple distinct vertices).
+    qtbot.mouseClick(pdf_ws.ink_tool_button, Qt.MouseButton.LeftButton)
+    assert pdf_ws.canvas.tool_mode == "ink"
+    pts_scene = [
+        QPointF(80.0, 140.0),
+        QPointF(115.0, 110.0),
+        QPointF(150.0, 165.0),
+        QPointF(195.0, 125.0),
+    ]
+    vp_pts = [pdf_ws.canvas.mapFromScene(pt) for pt in pts_scene]
+    qtbot.mousePress(pdf_ws.canvas.viewport(), Qt.MouseButton.LeftButton, pos=vp_pts[0])
+    for vp_pt in vp_pts[1:-1]:
+        qtbot.mouseMove(pdf_ws.canvas.viewport(), vp_pt)
+    assert pdf_ws.canvas.is_dragging
+    qtbot.mouseRelease(pdf_ws.canvas.viewport(), Qt.MouseButton.LeftButton, pos=vp_pts[-1])
+
+    inks = [ov for ov in pdf_ws._current_page().overlays if isinstance(ov, PdfInkOverlay)]
+    assert len(inks) == 1
+    ink_id = inks[0].id
+    assert len(inks[0].strokes_pt[0]) == 4
+    assert pdf_ws.canvas.selected_overlay_id == ink_id
+
+    # Move, resize, adjust stroke width & color, Delete + Undo.
+    center_vp = pdf_ws.canvas.mapFromScene(QPointF(135.0, 138.0))
+    qtbot.mousePress(pdf_ws.canvas.viewport(), Qt.MouseButton.LeftButton, pos=center_vp)
+    qtbot.mouseMove(pdf_ws.canvas.viewport(), center_vp + QPoint(18, 12))
+    qtbot.mouseRelease(
+        pdf_ws.canvas.viewport(), Qt.MouseButton.LeftButton, pos=center_vp + QPoint(18, 12)
+    )
+    pdf_ws.stroke_width_spin.setValue(3.5)
+    pdf_ws.set_overlay_color("#1d4ed8")
+    assert pdf_ws._current_page().overlays[0].stroke_width_pt == pytest.approx(3.5)
+    assert pdf_ws._current_page().overlays[0].color_hex == "#1d4ed8"
+
+    # 3. SignaturePadDialog multi-stroke capture.
+    dlg = SignaturePadDialog(pdf_ws)
+    dlg.show()
+    qtbot.waitExposed(dlg)
+    qtbot.mousePress(dlg.pad, Qt.MouseButton.LeftButton, pos=QPoint(25, 60))
+    qtbot.mouseMove(dlg.pad, QPoint(95, 35))
+    qtbot.mouseRelease(dlg.pad, Qt.MouseButton.LeftButton, pos=QPoint(160, 75))
+    qtbot.mousePress(dlg.pad, Qt.MouseButton.LeftButton, pos=QPoint(185, 85))
+    qtbot.mouseRelease(dlg.pad, Qt.MouseButton.LeftButton, pos=QPoint(230, 50))
+    assert dlg.accept_button.isEnabled()
+    assert len(dlg.strokes_tuple) == 2
+    dlg.stroke_width_spin.setValue(2.5)
+    pdf_ws.place_ink_strokes(
+        dlg.strokes_tuple,
+        pad_size=(float(dlg.pad.width()), float(dlg.pad.height())),
+        color_hex=dlg.selected_color,
+        stroke_width_pt=dlg.selected_width,
+    )
+    dlg.close()
+    assert sum(isinstance(ov, PdfInkOverlay) for ov in pdf_ws._current_page().overlays) == 2
+
+    # 4. Insert transparent PNG signature via dialog and verify in-memory handling + opacity + export.
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **kw: (str(png_path), ""))
+    png_ov = pdf_ws.open_png_signature_dialog()
+    assert isinstance(png_ov, PdfImageOverlay)
+    pdf_ws.opacity_spin.setValue(90.0)
+    # Move PNG inside the yellow band (center -> scene y~460) and verify Undo/Redo.
+    img_now = next(ov for ov in pdf_ws._current_page().overlays if isinstance(ov, PdfImageOverlay))
+    img_center = QPointF(img_now.x_pt + img_now.width_pt / 2, img_now.y_pt + img_now.height_pt / 2)
+    src_vp = pdf_ws.canvas.mapFromScene(img_center)
+    dst_vp = pdf_ws.canvas.mapFromScene(QPointF(220.0, 460.0))
+    qtbot.mousePress(pdf_ws.canvas.viewport(), Qt.MouseButton.LeftButton, pos=src_vp)
+    qtbot.mouseMove(pdf_ws.canvas.viewport(), dst_vp)
+    qtbot.mouseRelease(pdf_ws.canvas.viewport(), Qt.MouseButton.LeftButton, pos=dst_vp)
+
+    out_pdf = tmp_path / "sig_ui_out.pdf"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(out_pdf), ""))
+    assert pdf_ws.save_document()
+    qtbot.waitUntil(lambda: out_pdf.exists() and not window.tasks, timeout=20000)
+    assert not errors
+
+    with pymupdf.open(out_pdf) as check:
+        assert len(check[0].get_drawings()) >= 3
+        assert len(check[0].get_images()) >= 1
+        pix = check[0].get_pixmap(matrix=pymupdf.Matrix(1, 1), alpha=False)
+        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+        img_final = next(
+            ov for ov in pdf_ws._current_page().overlays if isinstance(ov, PdfImageOverlay)
+        )
+        # Yellow background stays visible in transparent top-right corner of the PNG signature.
+        tx = int(img_final.x_pt + img_final.width_pt * 0.85)
+        ty = int(img_final.y_pt + 2)
+        assert tuple(int(c) for c in arr[ty, tx]) == pytest.approx((255, 255, 0), abs=3)
+        # Opaque navy stroke pixels appear inside the left-center of the PNG signature box.
+        sx = int(img_final.x_pt + img_final.width_pt * 0.35)
+        sy = int(img_final.y_pt + img_final.height_pt * 0.5)
+        assert arr[sy, sx, 2] > arr[sy, sx, 0] + 50
+
+    # 5. Memory budget check on PdfUndoStack for large PNG signature history.
+    geom = PdfPageGeometryInfo(
+        0, (0.0, 0.0, 400.0, 400.0), (0.0, 0.0, 400.0, 400.0), 400.0, 400.0, 0
+    )
+    _ = PdfPageCoordinateAdapter(geom.mediabox, geom.cropbox)
+    stack = PdfUndoStack(max_history_bytes=120)
+    p_empty = (PdfPageState("p1", "s1", 0, geom, 0, ()),)
+    p_with_sig = (
+        PdfPageState(
+            "p1",
+            "s1",
+            0,
+            geom,
+            0,
+            (PdfImageOverlay("i1", 10, 10, 60, 20, png_bytes),),
+        ),
+    )
+    stack.reset(p_with_sig)
+    stack.push(p_empty, "remove")
+    # p_with_sig is now history-only and exceeds 120 bytes -> evicted automatically.
+    assert stack.history_bytes <= 120
+    assert stack.evicted_by_bytes and not stack.can_undo
+
+    window.close()
+    qtbot.waitUntil(lambda: window._closed, timeout=10000)

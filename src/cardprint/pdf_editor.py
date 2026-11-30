@@ -5,9 +5,13 @@ from __future__ import annotations
 import itertools
 import threading
 from dataclasses import dataclass, replace
-from math import isfinite
+from datetime import date
+from io import BytesIO
+from math import ceil, isfinite
 from pathlib import Path
 from typing import Callable
+
+from PIL import Image
 
 from .export import (
     OriginalGuard,
@@ -31,20 +35,39 @@ from .geometry import (
 from .pdf_worker import (
     DEFAULT_THUMBNAIL_BATCH_SIZE,
     ExportEditedPdfRequest,
+    ImageOverlayInstruction,
+    InkOverlayInstruction,
     PdfDetailedInfo,
     PdfDocumentCapabilities,
+    PdfOverlayInstruction,
     PdfPageGeometryInfo,
     PdfRequestHandle,
     PdfWorkerClient,
     RenderedImage,
     RenderEditorPageRequest,
+    StampOverlayInstruction,
     TextOverlayInstruction,
     ThumbnailBatchRequest,
     ThumbnailBatchResult,
+    WhiteoutOverlayInstruction,
     get_default_pdf_worker,
 )
 
 Rect4 = tuple[float, float, float, float]
+StrokePoints = tuple[tuple[float, float], ...]
+
+VALID_STAMP_KINDS: tuple[str, ...] = ("check", "cross", "date", "custom")
+INK_WIDTH_MIN_PT = 0.5
+INK_WIDTH_MAX_PT = 24.0
+MAX_INK_POINTS = 20_000
+MAX_SIGNATURE_IMAGE_BYTES = 16 * 1024 * 1024
+MAX_SIGNATURE_IMAGE_PIXELS = 16_000_000
+_PNG_HEADER = b"\x89PNG\r\n\x1a\n"
+
+_STAMP_DEFAULT_LABELS: dict[str, str] = {
+    "check": "✓",
+    "cross": "✕",
+}
 
 _ALIGN_TO_PYMUPDF: dict[str, int] = {"left": 0, "center": 1, "right": 2}
 _BOUNDS_EPSILON_PT = 1e-3
@@ -245,6 +268,324 @@ class PdfTextOverlay:
         object.__setattr__(self, "rotation_deg", int(self.rotation_deg) % 360)
 
 
+def validate_png_bytes(png_bytes: bytes) -> tuple[int, int]:
+    """Verify raw PNG bytes are valid, non-empty, and within pixel/size budgets."""
+    if not isinstance(png_bytes, bytes) or not png_bytes:
+        raise ValueError("Файл PNG-подписи пуст.")
+    if len(png_bytes) > MAX_SIGNATURE_IMAGE_BYTES:
+        raise ValueError("Размер файла PNG-подписи превышает допустимый предел (16 МиБ).")
+    if not png_bytes.startswith(_PNG_HEADER):
+        raise ValueError("Файл подписи не является корректным изображением PNG.")
+    try:
+        with BytesIO(png_bytes) as buf, Image.open(buf) as im:
+            if im.format != "PNG":
+                raise ValueError("Файл подписи не является изображением PNG.")
+            width, height = im.size
+            if width <= 0 or height <= 0:
+                raise ValueError("Размеры PNG-подписи должны быть положительными.")
+            if width * height > MAX_SIGNATURE_IMAGE_PIXELS:
+                raise ValueError("PNG-подпись слишком велика по числу пикселей (более 16 Мп).")
+            im.load()
+            return int(width), int(height)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError("Не удалось прочитать изображение PNG-подписи.") from exc
+
+
+def load_png_signature_bytes(path: str | Path) -> tuple[bytes, int, int]:
+    """Read and validate a local PNG signature image without writing or copying assets."""
+    target = Path(path)
+    if not target.is_file():
+        raise ValueError(f"Файл PNG-подписи не найден: «{target.name}».")
+    if target.stat().st_size > MAX_SIGNATURE_IMAGE_BYTES:
+        raise ValueError("Размер файла PNG-подписи превышает допустимый предел (16 МиБ).")
+    data = target.read_bytes()
+    width, height = validate_png_bytes(data)
+    return data, width, height
+
+
+def measure_stamp_box(
+    label: str,
+    font_family: str = "sans-bold",
+    size_pt: float = 18.0,
+    rotation_deg: int = 0,
+) -> tuple[float, float]:
+    """Compute generous unrotated stamp dimensions in PDF points for ``label``."""
+    pil_font = load_pil_font(font_family, size_pt, 72.0)
+    normalized = label.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n") or [label]
+    max_line_w = max(float(pil_font.getlength(line)) for line in lines)
+    disp_w = max(float(ceil(max_line_w + float(size_pt) * 0.8 + 8.0)), 22.0)
+    disp_h = max(float(ceil(len(lines) * float(size_pt) * 1.45 + 6.0)), 20.0)
+    if int(rotation_deg) % 360 in (90, 270):
+        return disp_h, disp_w
+    return disp_w, disp_h
+
+
+@dataclass(frozen=True)
+class PdfWhiteoutOverlay:
+    """Opaque masking rectangle stored in unrotated CropBox-relative PDF points."""
+
+    id: str
+    x_pt: float
+    y_pt: float
+    width_pt: float
+    height_pt: float
+    color_hex: str = "#ffffff"
+
+    def __post_init__(self):
+        if not isinstance(self.id, str) or not self.id.strip():
+            raise ValueError("Идентификатор области замазки не задан.")
+        coords = (self.x_pt, self.y_pt, self.width_pt, self.height_pt)
+        if any(not isfinite(float(v)) for v in coords):
+            raise ValueError("Координаты и размеры области замазки должны быть конечными числами.")
+        if float(self.width_pt) <= 0 or float(self.height_pt) <= 0:
+            raise ValueError("Ширина и высота области замазки должны быть положительными.")
+        parse_hex_color(self.color_hex)
+        object.__setattr__(self, "x_pt", float(self.x_pt))
+        object.__setattr__(self, "y_pt", float(self.y_pt))
+        object.__setattr__(self, "width_pt", float(self.width_pt))
+        object.__setattr__(self, "height_pt", float(self.height_pt))
+
+
+@dataclass(frozen=True)
+class PdfStampOverlay:
+    """Immutable quick stamp (✓, ✕, DD.MM.YYYY date, or custom text) in unrotated PDF points."""
+
+    id: str
+    kind: str
+    x_pt: float
+    y_pt: float
+    size_pt: float = 18.0
+    color_hex: str = "#111827"
+    label: str = ""
+    width_pt: float = 0.0
+    height_pt: float = 0.0
+    font_family: str = "sans-bold"
+    rotation_deg: int = 0
+    opacity: float = 1.0
+
+    def __post_init__(self):
+        if not isinstance(self.id, str) or not self.id.strip():
+            raise ValueError("Идентификатор штампа не задан.")
+        if self.kind not in VALID_STAMP_KINDS:
+            raise ValueError(f"Неизвестный тип штампа: {self.kind}.")
+        if self.font_family not in VALID_FONT_FAMILIES:
+            raise ValueError(f"Неизвестное семейство шрифта: {self.font_family}.")
+        if not isfinite(float(self.size_pt)) or not (
+            FONT_SIZE_MIN_PT <= float(self.size_pt) <= FONT_SIZE_MAX_PT
+        ):
+            raise ValueError(
+                f"Размер штампа должен быть от {FONT_SIZE_MIN_PT:g} до {FONT_SIZE_MAX_PT:g} pt."
+            )
+        if not isfinite(float(self.opacity)) or not (
+            OPACITY_MIN <= float(self.opacity) <= OPACITY_MAX
+        ):
+            raise ValueError(
+                f"Непрозрачность штампа должна быть от {int(OPACITY_MIN * 100)}% "
+                f"до {int(OPACITY_MAX * 100)}%."
+            )
+        if int(self.rotation_deg) != float(self.rotation_deg) or int(self.rotation_deg) % 90 != 0:
+            raise ValueError("Поворот штампа в PDF должен быть кратен 90°.")
+        parse_hex_color(self.color_hex)
+
+        resolved_label = self.label if isinstance(self.label, str) else ""
+        if not resolved_label.strip():
+            if self.kind in _STAMP_DEFAULT_LABELS:
+                resolved_label = _STAMP_DEFAULT_LABELS[self.kind]
+            elif self.kind == "date":
+                resolved_label = date.today().strftime("%d.%m.%Y")
+            else:
+                raise ValueError("Введите текст штампа.")
+
+        rot = int(self.rotation_deg) % 360
+        w = float(self.width_pt)
+        h = float(self.height_pt)
+        if w == 0.0 or h == 0.0:
+            auto_w, auto_h = measure_stamp_box(
+                resolved_label, self.font_family, float(self.size_pt), rot
+            )
+            if w == 0.0:
+                w = auto_w
+            if h == 0.0:
+                h = auto_h
+
+        coords = (self.x_pt, self.y_pt, w, h)
+        if any(not isfinite(float(v)) for v in coords):
+            raise ValueError("Координаты и размеры штампа должны быть конечными числами.")
+        if w <= 0 or h <= 0:
+            raise ValueError("Ширина и высота штампа должны быть положительными.")
+
+        object.__setattr__(self, "x_pt", float(self.x_pt))
+        object.__setattr__(self, "y_pt", float(self.y_pt))
+        object.__setattr__(self, "size_pt", float(self.size_pt))
+        object.__setattr__(self, "label", resolved_label)
+        object.__setattr__(self, "width_pt", w)
+        object.__setattr__(self, "height_pt", h)
+        object.__setattr__(self, "rotation_deg", rot)
+        object.__setattr__(self, "opacity", float(self.opacity))
+
+
+@dataclass(frozen=True)
+class PdfInkOverlay:
+    """Immutable freehand vector signature polylines stored verbatim in unrotated PDF points."""
+
+    id: str
+    strokes_pt: tuple[StrokePoints, ...]
+    stroke_width_pt: float = 2.0
+    color_hex: str = "#111827"
+    opacity: float = 1.0
+
+    def __post_init__(self):
+        if not isinstance(self.id, str) or not self.id.strip():
+            raise ValueError("Идентификатор подписи не задан.")
+        if not isfinite(float(self.stroke_width_pt)) or not (
+            INK_WIDTH_MIN_PT <= float(self.stroke_width_pt) <= INK_WIDTH_MAX_PT
+        ):
+            raise ValueError(
+                f"Толщина линии подписи должна быть от {INK_WIDTH_MIN_PT:g} "
+                f"до {INK_WIDTH_MAX_PT:g} pt."
+            )
+        if not isfinite(float(self.opacity)) or not (
+            OPACITY_MIN <= float(self.opacity) <= OPACITY_MAX
+        ):
+            raise ValueError(
+                f"Непрозрачность подписи должна быть от {int(OPACITY_MIN * 100)}% "
+                f"до {int(OPACITY_MAX * 100)}%."
+            )
+        parse_hex_color(self.color_hex)
+
+        coerced_strokes: list[StrokePoints] = []
+        total_points = 0
+        for raw_stroke in self.strokes_pt:
+            coerced_pts: list[tuple[float, float]] = []
+            for pt in raw_stroke:
+                if len(pt) != 2:
+                    raise ValueError("Точка штриха подписи должна содержать две координаты.")
+                px, py = float(pt[0]), float(pt[1])
+                if not isfinite(px) or not isfinite(py):
+                    raise ValueError("Координаты штриха подписи должны быть конечными числами.")
+                coerced_pts.append((px, py))
+                total_points += 1
+                if total_points > MAX_INK_POINTS:
+                    raise ValueError("Слишком много точек в рукописной подписи.")
+            if not coerced_pts:
+                raise ValueError("Штрих подписи не может быть пустым.")
+            coerced_strokes.append(tuple(coerced_pts))
+        if not coerced_strokes:
+            raise ValueError("Добавьте хотя бы один штрих подписи.")
+
+        object.__setattr__(self, "strokes_pt", tuple(coerced_strokes))
+        object.__setattr__(self, "stroke_width_pt", float(self.stroke_width_pt))
+        object.__setattr__(self, "opacity", float(self.opacity))
+
+    @property
+    def raw_bounds_pt(self) -> Rect4:
+        xs = [pt[0] for stroke in self.strokes_pt for pt in stroke]
+        ys = [pt[1] for stroke in self.strokes_pt for pt in stroke]
+        return (min(xs), min(ys), max(xs), max(ys))
+
+    @property
+    def x_pt(self) -> float:
+        return self.raw_bounds_pt[0]
+
+    @property
+    def y_pt(self) -> float:
+        return self.raw_bounds_pt[1]
+
+    @property
+    def width_pt(self) -> float:
+        b = self.raw_bounds_pt
+        return max(1.0, b[2] - b[0])
+
+    @property
+    def height_pt(self) -> float:
+        b = self.raw_bounds_pt
+        return max(1.0, b[3] - b[1])
+
+    def translated(self, dx_pt: float, dy_pt: float) -> "PdfInkOverlay":
+        dx = float(dx_pt)
+        dy = float(dy_pt)
+        if not isfinite(dx) or not isfinite(dy):
+            raise ValueError("Смещение подписи должно быть конечным числом.")
+        moved = tuple(
+            tuple((round(px + dx, 2), round(py + dy, 2)) for px, py in stroke)
+            for stroke in self.strokes_pt
+        )
+        return replace(self, strokes_pt=moved)
+
+    def scaled_to_rect(
+        self, new_x: float, new_y: float, new_w: float, new_h: float
+    ) -> "PdfInkOverlay":
+        nx, ny, nw, nh = float(new_x), float(new_y), float(new_w), float(new_h)
+        if any(not isfinite(v) for v in (nx, ny, nw, nh)) or nw <= 0 or nh <= 0:
+            raise ValueError("Размеры рамки подписи должны быть положительными.")
+        min_x, min_y, max_x, max_y = self.raw_bounds_pt
+        old_w = max_x - min_x
+        old_h = max_y - min_y
+        scaled = []
+        for stroke in self.strokes_pt:
+            pts = []
+            for px, py in stroke:
+                sx = nx + (nw / 2.0 if old_w <= 1e-6 else (px - min_x) * (nw / old_w))
+                sy = ny + (nh / 2.0 if old_h <= 1e-6 else (py - min_y) * (nh / old_h))
+                pts.append((round(sx, 2), round(sy, 2)))
+            scaled.append(tuple(pts))
+        return replace(self, strokes_pt=tuple(scaled))
+
+
+@dataclass(frozen=True)
+class PdfImageOverlay:
+    """Immutable transparent PNG signature overlay stored in memory (not persisted)."""
+
+    id: str
+    x_pt: float
+    y_pt: float
+    width_pt: float
+    height_pt: float
+    png_bytes: bytes
+    rotation_deg: int = 0
+    opacity: float = 1.0
+
+    def __post_init__(self):
+        if not isinstance(self.id, str) or not self.id.strip():
+            raise ValueError("Идентификатор изображения подписи не задан.")
+        coords = (self.x_pt, self.y_pt, self.width_pt, self.height_pt)
+        if any(not isfinite(float(v)) for v in coords):
+            raise ValueError("Координаты и размеры подписи должны быть конечными числами.")
+        if float(self.width_pt) <= 0 or float(self.height_pt) <= 0:
+            raise ValueError("Ширина и высота PNG-подписи должны быть положительными.")
+        if not isfinite(float(self.opacity)) or not (
+            OPACITY_MIN <= float(self.opacity) <= OPACITY_MAX
+        ):
+            raise ValueError(
+                f"Непрозрачность PNG-подписи должна быть от {int(OPACITY_MIN * 100)}% "
+                f"до {int(OPACITY_MAX * 100)}%."
+            )
+        if int(self.rotation_deg) != float(self.rotation_deg) or int(self.rotation_deg) % 90 != 0:
+            raise ValueError("Поворот изображения в PDF должен быть кратен 90°.")
+        validate_png_bytes(self.png_bytes)
+        object.__setattr__(self, "x_pt", float(self.x_pt))
+        object.__setattr__(self, "y_pt", float(self.y_pt))
+        object.__setattr__(self, "width_pt", float(self.width_pt))
+        object.__setattr__(self, "height_pt", float(self.height_pt))
+        object.__setattr__(self, "opacity", float(self.opacity))
+        object.__setattr__(self, "rotation_deg", int(self.rotation_deg) % 360)
+
+
+PdfOverlay = PdfTextOverlay | PdfWhiteoutOverlay | PdfStampOverlay | PdfInkOverlay | PdfImageOverlay
+
+
+def ordered_page_overlays(
+    overlays: tuple[PdfOverlay, ...] | list[PdfOverlay],
+) -> tuple[PdfOverlay, ...]:
+    """Return overlays in deterministic stacking order: whiteout beneath non-whiteout items."""
+    whiteouts = [ov for ov in overlays if isinstance(ov, PdfWhiteoutOverlay)]
+    foreground = [ov for ov in overlays if not isinstance(ov, PdfWhiteoutOverlay)]
+    return tuple(whiteouts + foreground)
+
+
 @dataclass(frozen=True)
 class PdfSource:
     """Registered local PDF source with fingerprint and inspected limitations."""
@@ -265,7 +606,7 @@ class PdfPageState:
     original_page_index: int
     geometry: PdfPageGeometryInfo
     extra_turns: int = 0
-    overlays: tuple[PdfTextOverlay, ...] = ()
+    overlays: tuple[PdfOverlay, ...] = ()
 
     @property
     def adapter(self) -> PdfPageCoordinateAdapter:
@@ -353,18 +694,149 @@ def create_upright_text_overlay(
     )
 
 
-def check_text_overlay_fit(overlay: PdfTextOverlay) -> str | None:
-    """Estimate whether ``overlay`` text fits inside its box; return a Russian error or None."""
+def create_upright_whiteout_overlay(
+    page: PdfPageState,
+    *,
+    overlay_id: str,
+    display_x_pt: float,
+    display_y_pt: float,
+    display_width_pt: float,
+    display_height_pt: float,
+    color_hex: str = "#ffffff",
+) -> PdfWhiteoutOverlay:
+    """Convert a display-space whiteout rectangle into an unrotated ``PdfWhiteoutOverlay``."""
+    vals = (display_x_pt, display_y_pt, display_width_pt, display_height_pt)
+    if any(not isfinite(float(v)) for v in vals):
+        raise ValueError("Координаты и размеры области замазки должны быть конечными числами.")
+    if float(display_width_pt) <= 0 or float(display_height_pt) <= 0:
+        raise ValueError("Ширина и высота области замазки должны быть положительными.")
+    unrot = page.adapter.display_to_unrotated_rect(
+        (
+            float(display_x_pt),
+            float(display_y_pt),
+            float(display_x_pt) + float(display_width_pt),
+            float(display_y_pt) + float(display_height_pt),
+        )
+    )
+    return PdfWhiteoutOverlay(
+        id=overlay_id,
+        x_pt=round(unrot[0], 2),
+        y_pt=round(unrot[1], 2),
+        width_pt=round(unrot[2] - unrot[0], 2),
+        height_pt=round(unrot[3] - unrot[1], 2),
+        color_hex=color_hex,
+    )
+
+
+def create_upright_stamp_overlay(
+    page: PdfPageState,
+    *,
+    overlay_id: str,
+    kind: str,
+    display_x_pt: float,
+    display_y_pt: float,
+    size_pt: float = 18.0,
+    color_hex: str = "#111827",
+    label: str = "",
+    font_family: str = "sans-bold",
+    opacity: float = 1.0,
+    stamp_date: date | None = None,
+) -> PdfStampOverlay:
+    """Create a page-clamped upright ``PdfStampOverlay`` resolving ``date`` once on insertion."""
+    if not isfinite(float(display_x_pt)) or not isfinite(float(display_y_pt)):
+        raise ValueError("Координаты штампа должны быть конечными числами.")
+    if kind not in VALID_STAMP_KINDS:
+        raise ValueError(f"Неизвестный тип штампа: {kind}.")
+    resolved_label = label if isinstance(label, str) else ""
+    if not resolved_label.strip():
+        if kind in _STAMP_DEFAULT_LABELS:
+            resolved_label = _STAMP_DEFAULT_LABELS[kind]
+        elif kind == "date":
+            resolved_day = stamp_date if stamp_date is not None else date.today()
+            resolved_label = resolved_day.strftime("%d.%m.%Y")
+        else:
+            raise ValueError("Введите текст штампа.")
+
+    box_w, box_h = measure_stamp_box(resolved_label, font_family, size_pt, 0)
+    disp_w, disp_h = page.adapter.display_size_pt
+    clamped_w = min(box_w, max(8.0, disp_w))
+    clamped_h = min(box_h, max(8.0, disp_h))
+    bx = max(0.0, min(float(display_x_pt), disp_w - clamped_w))
+    by = max(0.0, min(float(display_y_pt), disp_h - clamped_h))
+    unrot = page.adapter.display_to_unrotated_rect((bx, by, bx + clamped_w, by + clamped_h))
+    return PdfStampOverlay(
+        id=overlay_id,
+        kind=kind,
+        x_pt=round(unrot[0], 2),
+        y_pt=round(unrot[1], 2),
+        size_pt=float(size_pt),
+        color_hex=color_hex,
+        label=resolved_label,
+        width_pt=round(unrot[2] - unrot[0], 2),
+        height_pt=round(unrot[3] - unrot[1], 2),
+        font_family=font_family,
+        rotation_deg=page.effective_rotation,
+        opacity=opacity,
+    )
+
+
+def create_upright_image_overlay(
+    page: PdfPageState,
+    *,
+    overlay_id: str,
+    display_x_pt: float,
+    display_y_pt: float,
+    display_width_pt: float,
+    display_height_pt: float,
+    png_bytes: bytes,
+    opacity: float = 1.0,
+) -> PdfImageOverlay:
+    """Convert a display-space PNG signature rectangle into an unrotated ``PdfImageOverlay``."""
+    vals = (display_x_pt, display_y_pt, display_width_pt, display_height_pt)
+    if any(not isfinite(float(v)) for v in vals):
+        raise ValueError("Координаты и размеры PNG-подписи должны быть конечными числами.")
+    if float(display_width_pt) <= 0 or float(display_height_pt) <= 0:
+        raise ValueError("Ширина и высота PNG-подписи должны быть положительными.")
+    unrot = page.adapter.display_to_unrotated_rect(
+        (
+            float(display_x_pt),
+            float(display_y_pt),
+            float(display_x_pt) + float(display_width_pt),
+            float(display_y_pt) + float(display_height_pt),
+        )
+    )
+    return PdfImageOverlay(
+        id=overlay_id,
+        x_pt=round(unrot[0], 2),
+        y_pt=round(unrot[1], 2),
+        width_pt=round(unrot[2] - unrot[0], 2),
+        height_pt=round(unrot[3] - unrot[1], 2),
+        png_bytes=png_bytes,
+        rotation_deg=page.effective_rotation,
+        opacity=opacity,
+    )
+
+
+def _check_box_text_fit(
+    text: str,
+    font_family: str,
+    size_pt: float,
+    width_pt: float,
+    height_pt: float,
+    rotation_deg: int,
+    *,
+    kind_noun: str,
+) -> str | None:
     try:
-        validate_text_glyphs(overlay.text, overlay.font_family)
+        validate_text_glyphs(text, font_family)
     except ValueError as exc:
         return str(exc)
 
-    box_w = overlay.height_pt if overlay.rotation_deg in (90, 270) else overlay.width_pt
-    box_h = overlay.width_pt if overlay.rotation_deg in (90, 270) else overlay.height_pt
-    font = load_pil_font(overlay.font_family, overlay.font_size_pt, 72.0)
+    box_w = height_pt if rotation_deg in (90, 270) else width_pt
+    box_h = width_pt if rotation_deg in (90, 270) else height_pt
+    font = load_pil_font(font_family, size_pt, 72.0)
 
-    normalized = overlay.text.replace("\r\n", "\n").replace("\r", "\n")
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     paragraphs = normalized.split("\n")
     total_lines = 0
     for para in paragraphs:
@@ -376,7 +848,7 @@ def check_text_overlay_fit(overlay: PdfTextOverlay) -> str | None:
         for word in words:
             if font.getlength(word) > box_w + 1.0:
                 return (
-                    "Текст слишком широк для выбранной рамки. "
+                    f"{kind_noun} слишком широк для выбранной рамки. "
                     "Увеличьте ширину рамки или уменьшите размер шрифта."
                 )
             candidate = word if not current else f"{current} {word}"
@@ -388,19 +860,75 @@ def check_text_overlay_fit(overlay: PdfTextOverlay) -> str | None:
         if current:
             total_lines += 1
 
-    required_h = total_lines * overlay.font_size_pt * 1.2
+    required_h = total_lines * size_pt * 1.2
     if required_h > box_h + 1.5:
         return (
-            "Текст не помещается по высоте выбранной рамки. "
+            f"{kind_noun} не помещается по высоте выбранной рамки. "
             "Увеличьте высоту рамки или уменьшите размер шрифта."
         )
     return None
 
 
-def validate_overlay_for_page(overlay: PdfTextOverlay, page: PdfPageState) -> None:
-    """Validate glyph support and unrotated page bounds without clipping or shrinking text."""
-    validate_text_glyphs(overlay.text, overlay.font_family)
+def check_text_overlay_fit(overlay: PdfTextOverlay) -> str | None:
+    """Estimate whether ``overlay`` text fits inside its box; return a Russian error or None."""
+    return _check_box_text_fit(
+        overlay.text,
+        overlay.font_family,
+        overlay.font_size_pt,
+        overlay.width_pt,
+        overlay.height_pt,
+        overlay.rotation_deg,
+        kind_noun="Текст",
+    )
+
+
+def check_overlay_fit(overlay: PdfOverlay) -> str | None:
+    """Estimate whether any text/stamp overlay fits inside its box; return Russian error or None."""
+    if isinstance(overlay, PdfTextOverlay):
+        return check_text_overlay_fit(overlay)
+    if isinstance(overlay, PdfStampOverlay):
+        return _check_box_text_fit(
+            overlay.label,
+            overlay.font_family,
+            overlay.size_pt,
+            overlay.width_pt,
+            overlay.height_pt,
+            overlay.rotation_deg,
+            kind_noun="Штамп",
+        )
+    return None
+
+
+def validate_overlay_for_page(overlay: PdfOverlay, page: PdfPageState) -> None:
+    """Validate glyph/PNG constraints and unrotated page bounds without clipping or shrinking."""
     adapter = page.adapter
+    if isinstance(overlay, PdfTextOverlay):
+        validate_text_glyphs(overlay.text, overlay.font_family)
+        noun = "Текстовый блок"
+    elif isinstance(overlay, PdfStampOverlay):
+        validate_text_glyphs(overlay.label, overlay.font_family)
+        noun = "Штамп"
+    elif isinstance(overlay, PdfWhiteoutOverlay):
+        noun = "Область замазки"
+    elif isinstance(overlay, PdfImageOverlay):
+        validate_png_bytes(overlay.png_bytes)
+        noun = "PNG-подпись"
+    elif isinstance(overlay, PdfInkOverlay):
+        min_x, min_y, max_x, max_y = overlay.raw_bounds_pt
+        if (
+            min_x < -_BOUNDS_EPSILON_PT
+            or min_y < -_BOUNDS_EPSILON_PT
+            or max_x > adapter.unrotated_width_pt + _BOUNDS_EPSILON_PT
+            or max_y > adapter.unrotated_height_pt + _BOUNDS_EPSILON_PT
+        ):
+            raise ValueError(
+                f"Подпись «{overlay.id}» выходит за пределы страницы "
+                f"{page.original_page_index + 1}. Переместите или уменьшите рамку."
+            )
+        return
+    else:
+        raise ValueError("Неизвестный тип элемента PDF.")
+
     x0 = overlay.x_pt
     y0 = overlay.y_pt
     x1 = overlay.x_pt + overlay.width_pt
@@ -412,7 +940,7 @@ def validate_overlay_for_page(overlay: PdfTextOverlay, page: PdfPageState) -> No
         or y1 > adapter.unrotated_height_pt + _BOUNDS_EPSILON_PT
     ):
         raise ValueError(
-            f"Текстовый блок «{overlay.id}» выходит за пределы страницы "
+            f"{noun} «{overlay.id}» выходит за пределы страницы "
             f"{page.original_page_index + 1}. Переместите или уменьшите рамку."
         )
 
@@ -513,9 +1041,9 @@ class PdfDocumentSession:
                     notes.append(warning)
         return tuple(notes)
 
-    def next_overlay_id(self) -> str:
+    def next_overlay_id(self, prefix: str = "txt") -> str:
         self._overlay_seq += 1
-        return f"txt-{self._overlay_seq}"
+        return f"{prefix}-{self._overlay_seq}"
 
     def _find_page_index(self, page_id: str) -> int:
         for idx, page in enumerate(self._pages):
@@ -536,23 +1064,23 @@ class PdfDocumentSession:
         for source in self._sources.values():
             active_guard.validate_source(source.path, expected=source.fingerprint)
 
-    def add_text_overlay(self, page_id: str, overlay: PdfTextOverlay) -> PdfPageState:
+    def add_overlay(self, page_id: str, overlay: PdfOverlay) -> PdfPageState:
         idx = self._find_page_index(page_id)
         page = self._pages[idx]
         if any(existing.id == overlay.id for existing in page.overlays):
-            raise ValueError(f"Текстовый блок с идентификатором «{overlay.id}» уже существует.")
+            raise ValueError(f"Элемент с идентификатором «{overlay.id}» уже существует.")
         validate_overlay_for_page(overlay, page)
         updated = replace(page, overlays=page.overlays + (overlay,))
         self._pages[idx] = updated
         self.revision += 1
         return updated
 
-    def update_text_overlay(self, page_id: str, overlay: PdfTextOverlay) -> PdfPageState:
+    def update_overlay(self, page_id: str, overlay: PdfOverlay) -> PdfPageState:
         idx = self._find_page_index(page_id)
         page = self._pages[idx]
         validate_overlay_for_page(overlay, page)
         found = False
-        new_overlays: list[PdfTextOverlay] = []
+        new_overlays: list[PdfOverlay] = []
         for existing in page.overlays:
             if existing.id == overlay.id:
                 new_overlays.append(overlay)
@@ -560,22 +1088,31 @@ class PdfDocumentSession:
             else:
                 new_overlays.append(existing)
         if not found:
-            raise KeyError(f"Текстовый блок {overlay.id!r} не найден на странице {page_id!r}.")
+            raise KeyError(f"Элемент {overlay.id!r} не найден на странице {page_id!r}.")
         updated = replace(page, overlays=tuple(new_overlays))
         self._pages[idx] = updated
         self.revision += 1
         return updated
 
-    def remove_text_overlay(self, page_id: str, overlay_id: str) -> PdfPageState:
+    def remove_overlay(self, page_id: str, overlay_id: str) -> PdfPageState:
         idx = self._find_page_index(page_id)
         page = self._pages[idx]
         remaining = tuple(ov for ov in page.overlays if ov.id != overlay_id)
         if len(remaining) == len(page.overlays):
-            raise KeyError(f"Текстовый блок {overlay_id!r} не найден на странице {page_id!r}.")
+            raise KeyError(f"Элемент {overlay_id!r} не найден на странице {page_id!r}.")
         updated = replace(page, overlays=remaining)
         self._pages[idx] = updated
         self.revision += 1
         return updated
+
+    def add_text_overlay(self, page_id: str, overlay: PdfTextOverlay) -> PdfPageState:
+        return self.add_overlay(page_id, overlay)
+
+    def update_text_overlay(self, page_id: str, overlay: PdfTextOverlay) -> PdfPageState:
+        return self.update_overlay(page_id, overlay)
+
+    def remove_text_overlay(self, page_id: str, overlay_id: str) -> PdfPageState:
+        return self.remove_overlay(page_id, overlay_id)
 
     def rotate_page(self, page_id: str, turns: int = 1) -> PdfPageState:
         idx = self._find_page_index(page_id)
@@ -750,29 +1287,84 @@ def export_edited_pdf(
             raise ValueError(src.capabilities.blocking_reason)
 
     page_rotations: list[tuple[int, int]] = []
-    overlay_instructions: list[TextOverlayInstruction] = []
+    overlay_instructions: list[PdfOverlayInstruction] = []
     for page in snap.pages:
         if page.extra_turns % 4:
             page_rotations.append((page.original_page_index, page.extra_turns % 4))
-        for ov in page.overlays:
+        for ov in ordered_page_overlays(page.overlays):
             validate_overlay_for_page(ov, page)
-            r, g, b = parse_hex_color(ov.color_hex)
-            overlay_instructions.append(
-                TextOverlayInstruction(
-                    page_index=page.original_page_index,
-                    x_pt=ov.x_pt,
-                    y_pt=ov.y_pt,
-                    width_pt=ov.width_pt,
-                    height_pt=ov.height_pt,
-                    text=ov.text,
-                    font_family=ov.font_family,
-                    font_size_pt=ov.font_size_pt,
-                    color_rgb=(r / 255.0, g / 255.0, b / 255.0),
-                    align=_ALIGN_TO_PYMUPDF[ov.align],
-                    rotation_deg=ov.rotation_deg,
-                    opacity=ov.opacity,
+            if isinstance(ov, PdfImageOverlay):
+                overlay_instructions.append(
+                    ImageOverlayInstruction(
+                        page_index=page.original_page_index,
+                        x_pt=ov.x_pt,
+                        y_pt=ov.y_pt,
+                        width_pt=ov.width_pt,
+                        height_pt=ov.height_pt,
+                        png_bytes=ov.png_bytes,
+                        rotation_deg=ov.rotation_deg,
+                        opacity=ov.opacity,
+                    )
                 )
-            )
+                continue
+            r, g, b = parse_hex_color(ov.color_hex)
+            color_rgb = (r / 255.0, g / 255.0, b / 255.0)
+            if isinstance(ov, PdfWhiteoutOverlay):
+                overlay_instructions.append(
+                    WhiteoutOverlayInstruction(
+                        page_index=page.original_page_index,
+                        x_pt=ov.x_pt,
+                        y_pt=ov.y_pt,
+                        width_pt=ov.width_pt,
+                        height_pt=ov.height_pt,
+                        color_rgb=color_rgb,
+                    )
+                )
+            elif isinstance(ov, PdfTextOverlay):
+                overlay_instructions.append(
+                    TextOverlayInstruction(
+                        page_index=page.original_page_index,
+                        x_pt=ov.x_pt,
+                        y_pt=ov.y_pt,
+                        width_pt=ov.width_pt,
+                        height_pt=ov.height_pt,
+                        text=ov.text,
+                        font_family=ov.font_family,
+                        font_size_pt=ov.font_size_pt,
+                        color_rgb=color_rgb,
+                        align=_ALIGN_TO_PYMUPDF[ov.align],
+                        rotation_deg=ov.rotation_deg,
+                        opacity=ov.opacity,
+                    )
+                )
+            elif isinstance(ov, PdfStampOverlay):
+                overlay_instructions.append(
+                    StampOverlayInstruction(
+                        page_index=page.original_page_index,
+                        x_pt=ov.x_pt,
+                        y_pt=ov.y_pt,
+                        width_pt=ov.width_pt,
+                        height_pt=ov.height_pt,
+                        label=ov.label,
+                        font_family=ov.font_family,
+                        size_pt=ov.size_pt,
+                        color_rgb=color_rgb,
+                        rotation_deg=ov.rotation_deg,
+                        opacity=ov.opacity,
+                    )
+                )
+            elif isinstance(ov, PdfInkOverlay):
+                overlay_instructions.append(
+                    InkOverlayInstruction(
+                        page_index=page.original_page_index,
+                        strokes_pt=ov.strokes_pt,
+                        stroke_width_pt=ov.stroke_width_pt,
+                        color_rgb=color_rgb,
+                        opacity=ov.opacity,
+                    )
+                )
+            else:
+                raise ValueError("Неизвестный тип элемента редактирования PDF.")
 
     client = worker if worker is not None else get_default_pdf_worker()
 
@@ -782,7 +1374,7 @@ def export_edited_pdf(
                 source_path=str(source.path),
                 output_path=str(staging_path),
                 page_rotations=tuple(page_rotations),
-                text_overlays=tuple(overlay_instructions),
+                overlays=tuple(overlay_instructions),
                 subset_fonts=bool(subset_fonts),
                 session_id=snap.session_generation,
                 revision=snap.revision,
