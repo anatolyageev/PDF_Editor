@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QColorDialog,
     QComboBox,
     QDialog,
+    QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -47,6 +48,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QRadioButton,
     QScrollArea,
     QSplitter,
     QVBoxLayout,
@@ -65,6 +67,7 @@ from ..pdf_editor import (
     INK_WIDTH_MAX_PT,
     INK_WIDTH_MIN_PT,
     PdfDocumentSession,
+    PdfEncryptionStatus,
     PdfFormFieldState,
     PdfImageOverlay,
     PdfInkOverlay,
@@ -92,8 +95,11 @@ from ..pdf_editor import (
 )
 from ..pdf_worker import (
     DEFAULT_THUMBNAIL_BATCH_SIZE,
+    ExportEncryptionSpec,
     InspectPdfDetailedRequest,
     PdfDetailedInfo,
+    PdfInvalidPasswordError,
+    PdfPasswordRequiredError,
     PdfWorkerClient,
     RenderEditorPageRequest,
     ThumbnailBatchRequest,
@@ -1506,6 +1512,218 @@ class SignaturePadDialog(QDialog):
         return float(self.stroke_width_spin.value())
 
 
+class PdfPasswordDialog(QDialog):
+    """Modal password prompt for encrypted PDFs; clears line-edit buffers upon closing."""
+
+    def __init__(
+        self,
+        parent=None,
+        *,
+        filename: str,
+        reason: str,
+        error_text: str = "",
+        owner_mode: bool = False,
+    ):
+        super().__init__(parent)
+        self._captured_password: str = ""
+        title = "Пароль владельца PDF" if owner_mode else "Открытие защищённого PDF"
+        self.setWindowTitle(title)
+        self.setMinimumWidth(380)
+
+        layout = QVBoxLayout(self)
+        header = QLabel(f"Файл: {filename}\n{reason}")
+        header.setWordWrap(True)
+        layout.addWidget(header)
+
+        self.error_label = QLabel(error_text)
+        self.error_label.setWordWrap(True)
+        set_widget_property(self.error_label, "status", "error")
+        self.error_label.setVisible(bool(error_text))
+        layout.addWidget(self.error_label)
+
+        self.password_edit = QLineEdit()
+        self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password_edit.setPlaceholderText("Введите пароль (в памяти только на время сеанса)…")
+        self.password_edit.setAccessibleName("Поле ввода пароля PDF")
+        layout.addWidget(self.password_edit)
+
+        self.show_password_checkbox = QCheckBox("Показать пароль")
+        self.show_password_checkbox.toggled.connect(self._on_toggle_echo)
+        layout.addWidget(self.show_password_checkbox)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        if ok_btn is not None:
+            ok_btn.setText("Разблокировать" if owner_mode else "Открыть")
+        cancel_btn = buttons.button(QDialogButtonBox.StandardButton.Cancel)
+        if cancel_btn is not None:
+            cancel_btn.setText("Отмена")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.password_edit.setFocus()
+
+    def _on_toggle_echo(self, visible: bool) -> None:
+        self.password_edit.setEchoMode(
+            QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password
+        )
+
+    def accept(self) -> None:
+        self._captured_password = self.password_edit.text()
+        self.password_edit.clear()
+        super().accept()
+
+    def reject(self) -> None:
+        self._captured_password = ""
+        self.password_edit.clear()
+        super().reject()
+
+    def done(self, result: int) -> None:
+        self.password_edit.clear()
+        super().done(result)
+
+    def password(self) -> str:
+        return self._captured_password
+
+
+class PdfEncryptionPolicyDialog(QDialog):
+    """Explicit export encryption policy dialog for encrypted or merged PDFs."""
+
+    def __init__(self, parent=None, *, status: PdfEncryptionStatus):
+        super().__init__(parent)
+        self._captured_policy: ExportEncryptionSpec | None = None
+        self.setWindowTitle("Параметры шифрования при сохранении")
+        self.setMinimumWidth(440)
+
+        layout = QVBoxLayout(self)
+        sources_list = ", ".join(status.encrypted_source_names) or "PDF"
+        desc_text = "; ".join(status.encryption_descriptions) or "Шифрование PDF"
+        summary = QLabel(
+            f"Защищённые источники: {sources_list}\n"
+            f"Тип защиты: {desc_text}\n"
+            "Выберите политику шифрования для нового PDF-файла:"
+        )
+        summary.setWordWrap(True)
+        layout.addWidget(summary)
+
+        self.retain_radio = QRadioButton("Сохранить исходную защиту (пароль и шифрование)")
+        self.decrypt_radio = QRadioButton("Сохранить без пароля (снять защиту)")
+        self.new_password_radio = QRadioButton("Задать новый пароль (AES-256)")
+        layout.addWidget(self.retain_radio)
+        layout.addWidget(self.decrypt_radio)
+        layout.addWidget(self.new_password_radio)
+
+        if not status.single_encrypted:
+            self.retain_radio.setEnabled(False)
+            note = QLabel(
+                "Сохранение исходной защиты недоступно при объединении нескольких PDF — "
+                "выберите снятие защиты или задайте новый пароль."
+            )
+            note.setWordWrap(True)
+            set_widget_property(note, "status", "muted")
+            layout.addWidget(note)
+            self.decrypt_radio.setChecked(True)
+        else:
+            self.retain_radio.setChecked(True)
+
+        pw_box = QWidget()
+        pw_form = QFormLayout(pw_box)
+        pw_form.setContentsMargins(18, 2, 0, 2)
+        self.new_pw_edit = QLineEdit()
+        self.new_pw_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.new_pw_edit.setPlaceholderText("Новый пароль пользователя")
+        self.new_pw_edit.setAccessibleName("Новый пароль PDF")
+        self.confirm_pw_edit = QLineEdit()
+        self.confirm_pw_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.confirm_pw_edit.setPlaceholderText("Повторите пароль")
+        self.confirm_pw_edit.setAccessibleName("Подтверждение нового пароля PDF")
+        self.show_pw_checkbox = QCheckBox("Показать пароли")
+        self.show_pw_checkbox.toggled.connect(self._on_toggle_echo)
+        pw_form.addRow("Пароль:", self.new_pw_edit)
+        pw_form.addRow("Повтор:", self.confirm_pw_edit)
+        pw_form.addRow("", self.show_pw_checkbox)
+        layout.addWidget(pw_box)
+
+        self.error_label = QLabel()
+        self.error_label.setWordWrap(True)
+        set_widget_property(self.error_label, "status", "error")
+        self.error_label.hide()
+        layout.addWidget(self.error_label)
+
+        for radio in (self.retain_radio, self.decrypt_radio, self.new_password_radio):
+            radio.toggled.connect(self._sync_inputs)
+        self._sync_inputs()
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        if ok_btn is not None:
+            ok_btn.setText("Продолжить")
+        cancel_btn = buttons.button(QDialogButtonBox.StandardButton.Cancel)
+        if cancel_btn is not None:
+            cancel_btn.setText("Отмена")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _on_toggle_echo(self, visible: bool) -> None:
+        mode = QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password
+        self.new_pw_edit.setEchoMode(mode)
+        self.confirm_pw_edit.setEchoMode(mode)
+
+    def _sync_inputs(self) -> None:
+        enabled = self.new_password_radio.isChecked()
+        self.new_pw_edit.setEnabled(enabled)
+        self.confirm_pw_edit.setEnabled(enabled)
+        self.show_pw_checkbox.setEnabled(enabled)
+        if not enabled:
+            self.error_label.hide()
+
+    def _clear_inputs(self) -> None:
+        self.new_pw_edit.clear()
+        self.confirm_pw_edit.clear()
+
+    def accept(self) -> None:
+        if self.retain_radio.isChecked():
+            self._captured_policy = ExportEncryptionSpec(mode="retain")
+        elif self.decrypt_radio.isChecked():
+            self._captured_policy = ExportEncryptionSpec(mode="decrypt")
+        else:
+            pw1 = self.new_pw_edit.text()
+            pw2 = self.confirm_pw_edit.text()
+            if not pw1:
+                self.error_label.setText("Введите непустой пароль для защиты PDF.")
+                self.error_label.show()
+                return
+            if pw1 != pw2:
+                self.error_label.setText("Пароли не совпадают.")
+                self.error_label.show()
+                return
+            self._captured_policy = ExportEncryptionSpec(
+                mode="new_password",
+                user_pw=pw1,
+                owner_pw=pw1,
+                algorithm="aes256",
+            )
+        self._clear_inputs()
+        super().accept()
+
+    def reject(self) -> None:
+        self._captured_policy = None
+        self._clear_inputs()
+        super().reject()
+
+    def done(self, result: int) -> None:
+        self._clear_inputs()
+        super().done(result)
+
+    def selected_policy(self) -> ExportEncryptionSpec | None:
+        return self._captured_policy
+
+
 class PdfEditorWidget(PdfWorkspaceBase):
     """Mode 2 («Редактор PDF») interactive workspace backed by T-10 engine and T-19 worker."""
 
@@ -1534,6 +1752,8 @@ class PdfEditorWidget(PdfWorkspaceBase):
         self._active_stamp_kind = "check"
         self._date_provider = date.today
         self._page_images: dict[tuple[str, int], Image.Image] = {}
+        self._page_thumbnails: dict[tuple[str, int], QPixmap] = {}
+        self._confirmed_warning_keys: set[tuple[str, ...]] = set()
         self._overlay_errors: dict[str, str] = {}
         self._draft_text_overrides: dict[str, str] = {}
         self._themed_buttons: list[tuple[QPushButton, str, str]] = []
@@ -1597,10 +1817,16 @@ class PdfEditorWidget(PdfWorkspaceBase):
         self.pages_list.setIconSize(QSize(136, 102))
         self.pages_list.setViewMode(QListView.ViewMode.IconMode)
         self.pages_list.setResizeMode(QListView.ResizeMode.Adjust)
-        self.pages_list.setMovement(QListView.Movement.Static)
+        self.pages_list.setMovement(QListView.Movement.Snap)
+        self.pages_list.setDragEnabled(True)
+        self.pages_list.setAcceptDrops(True)
+        self.pages_list.setDropIndicatorShown(True)
+        self.pages_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.pages_list.setDefaultDropAction(Qt.DropAction.MoveAction)
         self.pages_list.setWordWrap(True)
         self.pages_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.pages_list.currentRowChanged.connect(self._on_page_row_changed)
+        self.pages_list.model().rowsMoved.connect(self._on_page_rows_moved)
         left_layout.addWidget(self.pages_list, 1)
         self.open_pdf_button = self._make_button(
             "Открыть PDF",
@@ -1610,6 +1836,33 @@ class PdfEditorWidget(PdfWorkspaceBase):
             tooltip="Открыть локальный PDF-файл (Ctrl+O)",
         )
         left_layout.addWidget(self.open_pdf_button)
+        self.merge_pdf_button = self._make_button(
+            "Добавить PDF",
+            self.merge_document,
+            variant="secondary",
+            icon_name="add_files",
+            tooltip="Добавить страницы из другого локального PDF в конец документа",
+        )
+        left_layout.addWidget(self.merge_pdf_button)
+        order_row = QHBoxLayout()
+        order_row.setSpacing(4)
+        self.page_up_button = self._make_button(
+            "Выше",
+            lambda: self.move_current_page(-1),
+            variant="secondary",
+            icon_name="move_up",
+            tooltip="Переместить выбранную страницу ближе к началу документа",
+        )
+        self.page_down_button = self._make_button(
+            "Ниже",
+            lambda: self.move_current_page(1),
+            variant="secondary",
+            icon_name="move_down",
+            tooltip="Переместить выбранную страницу ближе к концу документа",
+        )
+        order_row.addWidget(self.page_up_button, 1)
+        order_row.addWidget(self.page_down_button, 1)
+        left_layout.addLayout(order_row)
         self.rotate_page_button = self._make_button(
             "Повернуть страницу на 90°",
             self.rotate_current_page,
@@ -1618,6 +1871,14 @@ class PdfEditorWidget(PdfWorkspaceBase):
             tooltip="Повернуть текущую страницу на 90° по часовой стрелке",
         )
         left_layout.addWidget(self.rotate_page_button)
+        self.delete_page_button = self._make_button(
+            "Удалить стр.",
+            self.delete_current_page,
+            variant="danger",
+            icon_name="remove",
+            tooltip="Удалить выбранную страницу (исходный файл не изменяется)",
+        )
+        left_layout.addWidget(self.delete_page_button)
         splitter.addWidget(left)
 
         # Center pane: tool bar + page canvas + zoom bar
@@ -1754,6 +2015,16 @@ class PdfEditorWidget(PdfWorkspaceBase):
         set_widget_property(self.limitations_label, "status", "warning")
         self.limitations_label.hide()
         controls_layout.addWidget(self.limitations_label)
+
+        self.unlock_owner_button = self._make_button(
+            "Ввести пароль владельца…",
+            self.prompt_owner_unlock,
+            variant="secondary",
+            icon_name="lock",
+            tooltip="Разблокировать изменение и сохранение защищённого PDF с помощью пароля владельца",
+        )
+        self.unlock_owner_button.hide()
+        controls_layout.addWidget(self.unlock_owner_button)
 
         self.tools_group = QGroupBox("Штампы, замазка и подписи")
         tools_panel_layout = QVBoxLayout(self.tools_group)
@@ -2059,7 +2330,7 @@ class PdfEditorWidget(PdfWorkspaceBase):
             return False
         if self.canvas.is_dragging or self._overlay_errors:
             return False
-        if any(src.capabilities.blocking_reason is not None for src in self.session.sources):
+        if any(src.capabilities.blocking_reason is not None for src in self.session.active_sources):
             return False
         return True
 
@@ -2151,6 +2422,93 @@ class PdfEditorWidget(PdfWorkspaceBase):
             return None
         return self.host.pdf_worker
 
+    def _prompt_password(
+        self,
+        filename: str,
+        *,
+        reason: str,
+        error_text: str = "",
+        owner_mode: bool = False,
+    ) -> str | None:
+        dlg = PdfPasswordDialog(
+            self,
+            filename=filename,
+            reason=reason,
+            error_text=error_text,
+            owner_mode=owner_mode,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return dlg.password()
+
+    def _confirm_structural_warnings(self, warnings: tuple[str, ...]) -> bool:
+        if not warnings:
+            return True
+        text = "Перед изменением структуры документа обратите внимание:\n\n• " + "\n• ".join(
+            warnings
+        )
+        answer = QMessageBox.question(
+            self,
+            "Предупреждение о структуре PDF",
+            f"{text}\n\nПродолжить операцию?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _prompt_encryption_policy(self, status: PdfEncryptionStatus) -> ExportEncryptionSpec | None:
+        dlg = PdfEncryptionPolicyDialog(self, status=status)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return dlg.selected_policy()
+
+    def _is_session_read_only(self) -> bool:
+        return self.session is not None and any(
+            src.capabilities.blocking_reason is not None for src in self.session.active_sources
+        )
+
+    def _ensure_structural_edit_confirmed(
+        self,
+        *,
+        action: str,
+        extra_capabilities: tuple = (),
+    ) -> bool:
+        if self.session is None:
+            return False
+        warnings = self.session.structural_loss_warnings(
+            action=action,
+            extra_capabilities=extra_capabilities,
+        )
+        if not warnings:
+            return True
+        key = tuple(warnings)
+        if action != "merge" and key in self._confirmed_warning_keys:
+            return True
+        if not self._confirm_structural_warnings(warnings):
+            return False
+        if action != "merge":
+            self._confirmed_warning_keys.add(key)
+        return True
+
+    def _consume_last_pdf_exception(self) -> Exception | None:
+        if self.host is None:
+            return None
+        exc = getattr(self.host, "_last_pdf_exception", None)
+        if hasattr(self.host, "_last_pdf_exception"):
+            self.host._last_pdf_exception = None
+        return exc
+
+    def _is_password_error(self, exc: Exception | None, message: str) -> tuple[bool, bool]:
+        if isinstance(exc, PdfInvalidPasswordError):
+            return True, True
+        if isinstance(exc, PdfPasswordRequiredError):
+            return True, False
+        if "Неверный пароль" in message:
+            return True, True
+        if "защищён паролем" in message:
+            return True, False
+        return False, False
+
     def open_pdf(self, path: str | Path, *, force: bool = False) -> bool:
         if self._closed or self.host is None:
             return False
@@ -2183,69 +2541,109 @@ class PdfEditorWidget(PdfWorkspaceBase):
                 return
             self.host.original_guard.record_fingerprint(fp)
 
-            def on_inspect_done(info: PdfDetailedInfo) -> None:
+            def submit_inspect(password: str | None) -> None:
                 if self._closed or open_seq != self._open_seq or self.host is None:
                     return
-                sess_gen = _next_session_generation()
-                src_id = _next_source_id()
-                source = PdfSource(
-                    source_id=src_id,
-                    path=resolved,
-                    fingerprint=fp,
-                    page_count=info.page_count,
-                    capabilities=info.capabilities,
-                )
-                pages = [
-                    PdfPageState(
-                        page_id=_next_page_id(),
+
+                def on_inspect_done(info: PdfDetailedInfo) -> None:
+                    if self._closed or open_seq != self._open_seq or self.host is None:
+                        return
+                    sess_gen = _next_session_generation()
+                    src_id = _next_source_id()
+                    source = PdfSource(
                         source_id=src_id,
-                        original_page_index=pg.page_index,
-                        geometry=pg,
-                        extra_turns=0,
-                        overlays=(),
-                        form_fields=build_page_form_fields(src_id, pg.page_index, info.form_fields),
+                        path=resolved,
+                        fingerprint=fp,
+                        page_count=info.page_count,
+                        capabilities=info.capabilities,
                     )
-                    for pg in info.pages
-                ]
-                self.session = PdfDocumentSession(
-                    session_generation=sess_gen,
-                    sources={src_id: source},
-                    pages=pages,
-                    original_guard=self.host.original_guard,
-                )
-                self._saved_pages = self.session.pages
-                self.history.reset(self.session.pages)
-                self._page_images.clear()
-                self._overlay_errors.clear()
-                self._draft_text_overrides.clear()
-                self.last_exported_path = None
-                self.open_exported_button.hide()
-                self.current_page_id = pages[0].page_id if pages else None
-                self.canvas.select_overlay(None, emit=False)
-                self.canvas.select_form_field(
-                    pages[0].form_fields[0].field_id if pages and pages[0].form_fields else None,
-                    emit=False,
-                )
-                self._populate_page_rail()
-                self._sync_ui_state()
-                self.stateChanged.emit()
-                self._request_thumbnail_batch(open_seq, resolved, sess_gen, 0, info.page_count)
-                if self.current_page_id is not None:
-                    self._render_current_page(preserve_view=False)
-                self.host.statusBar().showMessage(
-                    f"Открыт PDF: {resolved.name} (страниц: {info.page_count})."
+                    pages = [
+                        PdfPageState(
+                            page_id=_next_page_id(),
+                            source_id=src_id,
+                            original_page_index=pg.page_index,
+                            geometry=pg,
+                            extra_turns=0,
+                            overlays=(),
+                            form_fields=build_page_form_fields(
+                                src_id, pg.page_index, info.form_fields
+                            ),
+                        )
+                        for pg in info.pages
+                    ]
+                    creds = {src_id: password} if password is not None else {}
+                    self.session = PdfDocumentSession(
+                        session_generation=sess_gen,
+                        sources={src_id: source},
+                        pages=pages,
+                        credentials=creds,
+                        original_guard=self.host.original_guard,
+                    )
+                    self._saved_pages = self.session.pages
+                    self.history.reset(self.session.pages)
+                    self._page_images.clear()
+                    self._page_thumbnails.clear()
+                    self._confirmed_warning_keys.clear()
+                    self._overlay_errors.clear()
+                    self._draft_text_overrides.clear()
+                    self.last_exported_path = None
+                    self.open_exported_button.hide()
+                    self.current_page_id = pages[0].page_id if pages else None
+                    self.canvas.select_overlay(None, emit=False)
+                    self.canvas.select_form_field(
+                        pages[0].form_fields[0].field_id
+                        if pages and pages[0].form_fields
+                        else None,
+                        emit=False,
+                    )
+                    self._populate_page_rail()
+                    self._sync_ui_state()
+                    self.stateChanged.emit()
+                    self._request_thumbnail_batch(
+                        open_seq, src_id, resolved, sess_gen, 0, info.page_count
+                    )
+                    if self.current_page_id is not None:
+                        self._render_current_page(preserve_view=False)
+                    self.host.statusBar().showMessage(
+                        f"Открыт PDF: {resolved.name} (страниц: {info.page_count})."
+                    )
+
+                def on_inspect_error(message: str) -> None:
+                    exc = self._consume_last_pdf_exception()
+                    if self._closed or open_seq != self._open_seq or self.host is None:
+                        return
+                    is_pw, is_invalid = self._is_password_error(exc, message)
+                    if is_pw:
+                        err_text = message if is_invalid else ""
+                        reason = (
+                            "Документ защищён паролем. Пароль хранится только в оперативной "
+                            "памяти и никогда не записывается на диск."
+                        )
+                        entered = self._prompt_password(
+                            resolved.name,
+                            reason=reason,
+                            error_text=err_text,
+                            owner_mode=False,
+                        )
+                        if entered is None:
+                            self.host.statusBar().showMessage("Открытие защищённого PDF отменено.")
+                            return
+                        submit_inspect(entered)
+                        return
+                    self.host.show_error(f"{resolved.name}: {message}")
+
+                self.host.submit_pdf(
+                    InspectPdfDetailedRequest(
+                        str(resolved),
+                        password=password,
+                        session_id=open_seq,
+                        revision=1,
+                    ),
+                    on_inspect_done,
+                    on_inspect_error,
                 )
 
-            def on_inspect_error(message: str) -> None:
-                if self._closed or open_seq != self._open_seq or self.host is None:
-                    return
-                self.host.show_error(f"{resolved.name}: {message}")
-
-            self.host.submit_pdf(
-                InspectPdfDetailedRequest(str(resolved), session_id=open_seq, revision=1),
-                on_inspect_done,
-                on_inspect_error,
-            )
+            submit_inspect(None)
 
         def on_fp_error(message: str) -> None:
             if self._closed or open_seq != self._open_seq or self.host is None:
@@ -2255,13 +2653,253 @@ class PdfEditorWidget(PdfWorkspaceBase):
         self.host.submit(lambda: fingerprint_file(resolved), on_fp_done, on_fp_error)
         return True
 
+    def merge_document(self) -> None:
+        if self.host is None or self._closed or self.session is None:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Добавить страницы из PDF",
+            "",
+            "PDF документы (*.pdf);;Все файлы (*)",
+        )
+        if path:
+            self.merge_pdf(Path(path))
+
+    def merge_pdf(self, path: str | Path) -> bool:
+        if self._closed or self.host is None or self.session is None:
+            return False
+        if self._is_session_read_only():
+            self.host.show_error(
+                "Текущий PDF открыт только для просмотра. Сначала разблокируйте его паролем владельца."
+            )
+            return False
+        target = Path(path)
+        if not target.is_file():
+            self.host.show_error(f"Файл PDF не найден: «{target.name}».")
+            return False
+        resolved = target.resolve()
+        self.host.register_original(resolved)
+        target_session_gen = self.session.session_generation
+        self.host.statusBar().showMessage(f"Чтение PDF для добавления: {resolved.name}…")
+
+        def on_fp_done(fp) -> None:
+            if (
+                self._closed
+                or self.host is None
+                or self.session is None
+                or self.session.session_generation != target_session_gen
+            ):
+                return
+            self.host.original_guard.record_fingerprint(fp)
+
+            def submit_merge_inspect(password: str | None) -> None:
+                if (
+                    self._closed
+                    or self.host is None
+                    or self.session is None
+                    or self.session.session_generation != target_session_gen
+                ):
+                    return
+
+                def on_inspect_done(info: PdfDetailedInfo) -> None:
+                    if (
+                        self._closed
+                        or self.host is None
+                        or self.session is None
+                        or self.session.session_generation != target_session_gen
+                    ):
+                        return
+                    if not self._ensure_structural_edit_confirmed(
+                        action="merge",
+                        extra_capabilities=(info.capabilities,),
+                    ):
+                        self.host.statusBar().showMessage("Добавление PDF отменено.")
+                        return
+                    self._flush_pending_history()
+                    self.canvas.cancel_drag(emit=False)
+                    src_id = _next_source_id()
+                    source = PdfSource(
+                        source_id=src_id,
+                        path=resolved,
+                        fingerprint=fp,
+                        page_count=info.page_count,
+                        capabilities=info.capabilities,
+                    )
+                    new_pages = tuple(
+                        PdfPageState(
+                            page_id=_next_page_id(),
+                            source_id=src_id,
+                            original_page_index=pg.page_index,
+                            geometry=pg,
+                            extra_turns=0,
+                            overlays=(),
+                            form_fields=build_page_form_fields(
+                                src_id, pg.page_index, info.form_fields
+                            ),
+                        )
+                        for pg in info.pages
+                    )
+                    self.session.append_inspected_source(source, new_pages, password=password)
+                    self.history.push(self.session.pages, f"Добавление PDF ({resolved.name})")
+                    self._populate_page_rail()
+                    self._sync_ui_state()
+                    self.stateChanged.emit()
+                    self._request_thumbnail_batch(
+                        self._open_seq,
+                        src_id,
+                        resolved,
+                        target_session_gen,
+                        0,
+                        info.page_count,
+                    )
+                    self.host.statusBar().showMessage(
+                        f"Добавлено страниц из {resolved.name}: {info.page_count}."
+                    )
+
+                def on_inspect_error(message: str) -> None:
+                    exc = self._consume_last_pdf_exception()
+                    if (
+                        self._closed
+                        or self.host is None
+                        or self.session is None
+                        or self.session.session_generation != target_session_gen
+                    ):
+                        return
+                    is_pw, is_invalid = self._is_password_error(exc, message)
+                    if is_pw:
+                        err_text = message if is_invalid else ""
+                        entered = self._prompt_password(
+                            resolved.name,
+                            reason="Добавляемый PDF защищён паролем.",
+                            error_text=err_text,
+                            owner_mode=False,
+                        )
+                        if entered is None:
+                            self.host.statusBar().showMessage(
+                                "Добавление защищённого PDF отменено."
+                            )
+                            return
+                        submit_merge_inspect(entered)
+                        return
+                    self.host.show_error(f"{resolved.name}: {message}")
+
+                self.host.submit_pdf(
+                    InspectPdfDetailedRequest(
+                        str(resolved),
+                        password=password,
+                        session_id=target_session_gen,
+                        revision=self.session.revision,
+                    ),
+                    on_inspect_done,
+                    on_inspect_error,
+                )
+
+            submit_merge_inspect(None)
+
+        def on_fp_error(message: str) -> None:
+            if self._closed or self.host is None:
+                return
+            self.host.show_error(message)
+
+        self.host.submit(lambda: fingerprint_file(resolved), on_fp_done, on_fp_error)
+        return True
+
+    def prompt_owner_unlock(self) -> bool:
+        if self._closed or self.host is None or self.session is None:
+            return False
+        cur_page = self._current_page()
+        restricted: list[PdfSource] = [
+            src
+            for src in self.session.active_sources
+            if src.capabilities.is_encrypted and src.capabilities.blocking_reason is not None
+        ]
+        if not restricted:
+            return False
+        target_src = next(
+            (src for src in restricted if cur_page and src.source_id == cur_page.source_id),
+            restricted[0],
+        )
+        sess_gen = self.session.session_generation
+
+        def submit_owner_inspect(error_text: str = "") -> bool:
+            entered = self._prompt_password(
+                target_src.path.name,
+                reason=(
+                    "Права этого PDF запрещают изменение и сохранение. "
+                    "Введите пароль владельца, чтобы разблокировать редактирование."
+                ),
+                error_text=error_text,
+                owner_mode=True,
+            )
+            if entered is None:
+                return False
+
+            def on_owner_done(info: PdfDetailedInfo) -> None:
+                if (
+                    self._closed
+                    or self.host is None
+                    or self.session is None
+                    or self.session.session_generation != sess_gen
+                ):
+                    return
+                if info.capabilities.auth_level not in (4, 6):
+                    submit_owner_inspect(
+                        "Введён пароль пользователя. Для снятия ограничений нужен пароль владельца."
+                    )
+                    return
+                self.session.apply_inspected_source_unlock(target_src.source_id, info, entered)
+                self._revalidate_all_overlays()
+                self._render_current_page(preserve_view=True)
+                self._sync_ui_state()
+                self.stateChanged.emit()
+                self.host.statusBar().showMessage(
+                    f"Редактирование PDF «{target_src.path.name}» разблокировано."
+                )
+
+            def on_owner_error(message: str) -> None:
+                exc = self._consume_last_pdf_exception()
+                if (
+                    self._closed
+                    or self.host is None
+                    or self.session is None
+                    or self.session.session_generation != sess_gen
+                ):
+                    return
+                is_pw, _is_invalid = self._is_password_error(exc, message)
+                if is_pw:
+                    submit_owner_inspect(message)
+                    return
+                self.host.show_error(message)
+
+            self.host.submit_pdf(
+                InspectPdfDetailedRequest(
+                    str(target_src.path),
+                    password=entered,
+                    session_id=sess_gen,
+                    revision=self.session.revision,
+                ),
+                on_owner_done,
+                on_owner_error,
+            )
+            return True
+
+        return submit_owner_inspect()
+
     def _request_thumbnail_batch(
-        self, open_seq: int, pdf_path: Path, session_gen: int, start_page: int, total_pages: int
+        self,
+        open_seq: int,
+        source_id: str,
+        pdf_path: Path,
+        session_gen: int,
+        start_page: int,
+        total_pages: int,
     ) -> None:
         if (
             self._closed
             or open_seq != self._open_seq
             or self.host is None
+            or self.session is None
+            or self.session.session_generation != session_gen
             or start_page >= total_pages
         ):
             return
@@ -2274,15 +2912,26 @@ class PdfEditorWidget(PdfWorkspaceBase):
                 or self.session.session_generation != session_gen
             ):
                 return
-            for page_idx, rendered in batch.items:
-                if 0 <= page_idx < self.pages_list.count():
-                    item = self.pages_list.item(page_idx)
-                    if item is not None:
-                        item.setIcon(QIcon(pixmap(rendered.to_pil())))
+            for orig_page_idx, rendered in batch.items:
+                pm = pixmap(rendered.to_pil())
+                self._page_thumbnails[(source_id, orig_page_idx)] = pm
+                for row in range(self.pages_list.count()):
+                    item = self.pages_list.item(row)
+                    if item is None:
+                        continue
+                    pid = item.data(PAGE_ID_ROLE)
+                    if not isinstance(pid, str):
+                        continue
+                    try:
+                        pg = self.session.get_page(pid)
+                    except KeyError:
+                        continue
+                    if pg.source_id == source_id and pg.original_page_index == orig_page_idx:
+                        item.setIcon(self._icon_for_page(pg, pm))
             next_start = batch.items[-1][0] + 1 if batch.items else total_pages
             if next_start < total_pages:
                 self._request_thumbnail_batch(
-                    open_seq, pdf_path, session_gen, next_start, total_pages
+                    open_seq, source_id, pdf_path, session_gen, next_start, total_pages
                 )
 
         def on_err(_msg: str) -> None:
@@ -2295,12 +2944,20 @@ class PdfEditorWidget(PdfWorkspaceBase):
                 count=DEFAULT_THUMBNAIL_BATCH_SIZE,
                 max_width=136,
                 max_height=102,
+                password=self.session.get_source_password(source_id),
                 session_id=session_gen,
-                revision=self.session.revision if self.session else 1,
+                revision=self.session.revision,
             ),
             on_batch,
             on_err,
         )
+
+    def _icon_for_page(self, page: PdfPageState, base_pm: QPixmap) -> QIcon:
+        turns = page.extra_turns % 4
+        if turns == 0:
+            return QIcon(base_pm)
+        rotated = base_pm.transformed(QTransform().rotate(turns * 90))
+        return QIcon(rotated)
 
     def _populate_page_rail(self) -> None:
         self._syncing = True
@@ -2310,10 +2967,19 @@ class PdfEditorWidget(PdfWorkspaceBase):
                 self.page_count_label.setText("Страниц: 0")
                 return
             self.page_count_label.setText(f"Страниц: {self.session.page_count}")
+            multi_src = len(self.session.active_sources) > 1
             for idx, page in enumerate(self.session.pages):
-                item = QListWidgetItem(f"Стр. {idx + 1}")
+                label = (
+                    f"Стр. {idx + 1} · {self.session.get_source(page.source_id).path.stem[:12]}"
+                    if multi_src
+                    else f"Стр. {idx + 1}"
+                )
+                item = QListWidgetItem(label)
                 item.setData(PAGE_ID_ROLE, page.page_id)
                 item.setSizeHint(QSize(160, 128))
+                cached_pm = self._page_thumbnails.get((page.source_id, page.original_page_index))
+                if cached_pm is not None:
+                    item.setIcon(self._icon_for_page(page, cached_pm))
                 self.pages_list.addItem(item)
             if self.current_page_id is not None:
                 for row in range(self.pages_list.count()):
@@ -2439,6 +3105,7 @@ class PdfEditorWidget(PdfWorkspaceBase):
                 page.original_page_index,
                 scale=self._render_scale,
                 extra_turns=req_extra_turns,
+                password=self.session.get_source_password(source.source_id),
                 session_id=sess_gen,
                 revision=req_rev,
             ),
@@ -2756,15 +3423,97 @@ class PdfEditorWidget(PdfWorkspaceBase):
 
     def rotate_current_page(self) -> None:
         page = self._current_page()
-        if page is None or self.session is None:
+        if page is None or self.session is None or self._is_session_read_only():
             return
         self._flush_pending_history()
         self.canvas.cancel_drag(emit=False)
         self.session.rotate_page(page.page_id, turns=1)
         self.history.push(self.session.pages, "Поворот страницы PDF")
+        self._populate_page_rail()
         self._render_current_page(preserve_view=False)
         self._sync_ui_state()
         self.stateChanged.emit()
+
+    def move_current_page(self, delta: int) -> bool:
+        page = self._current_page()
+        if page is None or self.session is None or self._is_session_read_only():
+            return False
+        cur_idx = next(
+            (i for i, pg in enumerate(self.session.pages) if pg.page_id == page.page_id), -1
+        )
+        target_idx = cur_idx + int(delta)
+        if cur_idx < 0 or not (0 <= target_idx < self.session.page_count) or cur_idx == target_idx:
+            return False
+        if not self._ensure_structural_edit_confirmed(action="reorder"):
+            return False
+        self._flush_pending_history()
+        self.canvas.cancel_drag(emit=False)
+        self.session.move_page(page.page_id, target_idx)
+        self.history.push(self.session.pages, "Изменение порядка страниц")
+        self._populate_page_rail()
+        self._sync_ui_state()
+        self.stateChanged.emit()
+        if self.host is not None:
+            self.host.statusBar().showMessage(f"Страница перемещена на позицию {target_idx + 1}.")
+        return True
+
+    def _on_page_rows_moved(self, *_args) -> None:
+        if self._syncing or self.session is None:
+            return
+        if self._is_session_read_only():
+            self._populate_page_rail()
+            return
+        new_order: list[str] = []
+        for row in range(self.pages_list.count()):
+            item = self.pages_list.item(row)
+            pid = item.data(PAGE_ID_ROLE) if item is not None else None
+            if isinstance(pid, str):
+                new_order.append(pid)
+        cur_order = [pg.page_id for pg in self.session.pages]
+        if new_order == cur_order or len(new_order) != len(cur_order):
+            self._populate_page_rail()
+            return
+        if not self._ensure_structural_edit_confirmed(action="reorder"):
+            self._populate_page_rail()
+            return
+        self._flush_pending_history()
+        self.canvas.cancel_drag(emit=False)
+        self.session.reorder_pages(new_order)
+        self.history.push(self.session.pages, "Перемещение страниц в списке")
+        self._populate_page_rail()
+        self._sync_ui_state()
+        self.stateChanged.emit()
+
+    def delete_current_page(self) -> bool:
+        page = self._current_page()
+        if page is None or self.session is None or self._is_session_read_only():
+            return False
+        if self.session.page_count <= 1:
+            return False
+        if not self._ensure_structural_edit_confirmed(action="delete"):
+            return False
+        self._flush_pending_history()
+        self.canvas.cancel_drag(emit=False)
+        self._draft_text_overrides.clear()
+        next_page_id = self.session.delete_page(page.page_id)
+        self.current_page_id = next_page_id
+        self.canvas.select_overlay(None, emit=False)
+        new_cur = self._current_page()
+        self.canvas.select_form_field(
+            new_cur.form_fields[0].field_id if new_cur and new_cur.form_fields else None,
+            emit=False,
+        )
+        self._revalidate_all_overlays()
+        self.history.push(self.session.pages, "Удаление страницы PDF")
+        self._populate_page_rail()
+        self._render_current_page(preserve_view=False)
+        self._sync_ui_state()
+        self.stateChanged.emit()
+        if self.host is not None:
+            self.host.statusBar().showMessage(
+                f"Страница удалена. Осталось страниц: {self.session.page_count}."
+            )
+        return True
 
     def _focus_text_editor(self, _overlay_id: str) -> None:
         if self.text_edit.isEnabled():
@@ -3076,13 +3825,19 @@ class PdfEditorWidget(PdfWorkspaceBase):
             return
         self.canvas.cancel_drag(emit=False)
         self._draft_text_overrides.clear()
-        self.session._pages = list(pages)
-        self.session.revision += 1
+        self.session.replace_pages(pages)
         self._revalidate_all_overlays()
         if self.current_page_id is not None and all(
             pg.page_id != self.current_page_id for pg in pages
         ):
             self.current_page_id = pages[0].page_id if pages else None
+            self.canvas.select_overlay(None, emit=False)
+            cur = self._current_page()
+            self.canvas.select_form_field(
+                cur.form_fields[0].field_id if cur and cur.form_fields else None,
+                emit=False,
+            )
+        self._populate_page_rail()
         self._render_current_page(preserve_view=True)
         self._sync_ui_state()
         self.stateChanged.emit()
@@ -3283,7 +4038,15 @@ class PdfEditorWidget(PdfWorkspaceBase):
                 for f in pg.form_fields
                 if f.editable and f.is_modified
             )
-            src_name = self.session.sources[0].path.name
+            active_sources = self.session.active_sources
+            src_name = (
+                active_sources[0].path.name if active_sources else self.session.sources[0].path.name
+            )
+            if len(active_sources) > 1:
+                src_name = f"{src_name} (+{len(active_sources) - 1} PDF)"
+            enc_status = self.session.encryption_export_status()
+            enc_note = " · 🔒 зашифрован" if enc_status.any_encrypted else ""
+            ro_note = " · только просмотр" if self._is_session_read_only() else ""
             extra_note = (
                 " (старые PNG-шаги истории освобождены по лимиту памяти)"
                 if self.history.evicted_by_bytes
@@ -3291,7 +4054,8 @@ class PdfEditorWidget(PdfWorkspaceBase):
             )
             form_note = f" · полей формы изменено: {modified_forms}" if modified_forms else ""
             self.status_label.setText(
-                f"✓ Документ: {src_name} · страниц: {self.session.page_count} · элементов: {total_overlays}{form_note}{extra_note}."
+                f"✓ Документ: {src_name} · страниц: {self.session.page_count} · "
+                f"элементов: {total_overlays}{form_note}{enc_note}{ro_note}{extra_note}."
             )
             set_widget_property(self.status_label, "status", "ok")
 
@@ -3308,9 +4072,39 @@ class PdfEditorWidget(PdfWorkspaceBase):
 
     def _sync_ui_state(self) -> None:
         has_session = self.session is not None and self.current_page_id is not None
-        self.rotate_page_button.setEnabled(has_session)
+        is_read_only = self._is_session_read_only()
+        can_mutate = has_session and not is_read_only
+        if is_read_only and self.canvas.tool_mode != "select":
+            self.set_tool("select")
+
+        cur_row = -1
+        total_pages = self.session.page_count if self.session is not None else 0
+        if has_session and self.session is not None:
+            cur_row = next(
+                (
+                    i
+                    for i, pg in enumerate(self.session.pages)
+                    if pg.page_id == self.current_page_id
+                ),
+                -1,
+            )
+
+        self.merge_pdf_button.setEnabled(can_mutate)
+        self.page_up_button.setEnabled(can_mutate and cur_row > 0)
+        self.page_down_button.setEnabled(can_mutate and 0 <= cur_row < total_pages - 1)
+        self.rotate_page_button.setEnabled(can_mutate)
+        self.delete_page_button.setEnabled(can_mutate and total_pages > 1)
+        self.pages_list.setDragEnabled(can_mutate and total_pages > 1)
+
+        needs_owner = has_session and any(
+            src.capabilities.is_encrypted and src.capabilities.blocking_reason is not None
+            for src in (self.session.active_sources if self.session is not None else ())
+        )
+        self.unlock_owner_button.setVisible(needs_owner)
+        self.unlock_owner_button.setEnabled(needs_owner)
+
+        self.select_tool_button.setEnabled(has_session)
         for btn in (
-            self.select_tool_button,
             self.text_tool_button,
             self.whiteout_tool_button,
             self.stamp_tool_button,
@@ -3324,7 +4118,7 @@ class PdfEditorWidget(PdfWorkspaceBase):
             self.signature_pad_button,
             self.insert_png_signature_button,
         ):
-            btn.setEnabled(has_session)
+            btn.setEnabled(can_mutate)
         self._sync_text_inspector()
         self._sync_form_inspector()
         self._sync_status_and_errors()
@@ -3333,7 +4127,7 @@ class PdfEditorWidget(PdfWorkspaceBase):
         if self.host is None or self._closed:
             return False
         self._flush_pending_history()
-        if self.session is None:
+        if self.session is None or self.session.page_count == 0:
             self.host._pending_close_after_export = False
             self.host.show_error("Сначала откройте локальный PDF-документ.")
             return False
@@ -3350,16 +4144,18 @@ class PdfEditorWidget(PdfWorkspaceBase):
             self.stateChanged.emit()
             self.host.show_error(next(iter(self._overlay_errors.values())))
             return False
-        for src in self.session.sources:
+        for src in self.session.active_sources:
             if src.capabilities.blocking_reason is not None:
                 self.host._pending_close_after_export = False
                 self.host.show_error(src.capabilities.blocking_reason)
                 return False
 
         snap: PdfSessionSnapshot = self.session.snapshot()
+        enc_status = self.session.encryption_export_status()
         saved_pages_candidate = snap.pages
         source_paths = tuple(src.path for _, src in snap.sources)
-        default_stem = source_paths[0].stem if source_paths else "Документ"
+        active_first = self.session.active_sources[0].path
+        default_stem = active_first.stem if active_first else "Документ"
         self._save_seq += 1
         save_seq = self._save_seq
         self.host._pending_close_after_export = close_on_success
@@ -3373,6 +4169,15 @@ class PdfEditorWidget(PdfWorkspaceBase):
         def on_validated(_res) -> None:
             if self._closed or save_seq != self._save_seq or self.host is None:
                 return
+            enc_policy = ExportEncryptionSpec()
+            if enc_status.any_encrypted:
+                chosen = self._prompt_encryption_policy(enc_status)
+                if chosen is None:
+                    self.host._pending_close_after_export = False
+                    self.host.statusBar().showMessage("Сохранение защищённого PDF отменено.")
+                    return
+                enc_policy = chosen
+
             selection = self.host.select_and_guard_save_target(
                 title="Сохранить новый PDF",
                 default_name=f"{default_stem}_edited.pdf",
@@ -3394,6 +4199,7 @@ class PdfEditorWidget(PdfWorkspaceBase):
                     overwrite=overwrite,
                     worker=self.host.pdf_worker,
                     original_guard=self.host.original_guard,
+                    encryption_policy=enc_policy,
                 )
 
             def on_exported(saved_path: Path) -> None:

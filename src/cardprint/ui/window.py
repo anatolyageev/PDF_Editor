@@ -1649,6 +1649,7 @@ class MainWindow(QMainWindow):
         key = id(bridge)
         self.tasks[key] = bridge
         bridge.success.connect(success)
+        bridge.error_exception.connect(lambda exc: setattr(self, "_last_pdf_exception", exc))
         bridge.error.connect(error or self.show_error)
         if cancelled is not None:
             bridge.cancelled.connect(cancelled)

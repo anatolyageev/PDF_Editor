@@ -36,7 +36,13 @@ from cardprint.pdf_editor import (
     load_png_signature_bytes,
     ordered_page_overlays,
 )
-from cardprint.pdf_worker import PdfWorkerClient, RequestCancelledError
+from cardprint.pdf_worker import (
+    ExportEncryptionSpec,
+    PdfInvalidPasswordError,
+    PdfPasswordRequiredError,
+    PdfWorkerClient,
+    RequestCancelledError,
+)
 
 
 def _make_vector_pdf(path: Path, pages: int = 3) -> None:
@@ -1238,3 +1244,395 @@ def test_acroform_fields_on_rotated_and_cropped_pages(tmp_path):
             wg = list(pg.widgets() or ())[0]
             assert wg.field_value == f"Форма №{idx + 1}"
             assert f"Форма №{idx + 1}" in pg.get_text("text", flags=0)
+
+
+def test_encrypted_pdf_unlock_invalid_password_readonly_permissions_and_export_policies(tmp_path):
+    restricted_pdf = tmp_path / "restricted.pdf"
+    doc = pymupdf.open()
+    for idx in range(2):
+        page = doc.new_page(width=450, height=600)
+        page.insert_text((40, 60), f"ENCRYPTED PAGE {idx + 1}", fontsize=14)
+        if idx == 0:
+            w = pymupdf.Widget()
+            w.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+            w.field_name = "applicant"
+            w.rect = pymupdf.Rect(40, 90, 260, 122)
+            w.field_value = "Начальное"
+            w.text_fontsize = 12
+            page.add_widget(w)
+    doc.save(
+        restricted_pdf,
+        encryption=pymupdf.PDF_ENCRYPT_AES_256,
+        user_pw="user123",
+        owner_pw="owner456",
+        permissions=pymupdf.PDF_PERM_PRINT,
+    )
+    doc.close()
+    orig_digest = hashlib.sha256(restricted_pdf.read_bytes()).hexdigest()
+
+    guard = OriginalGuard()
+    worker = PdfWorkerClient()
+    try:
+        with pytest.raises(PdfPasswordRequiredError):
+            PdfDocumentSession.open(restricted_pdf, worker=worker, original_guard=guard)
+
+        with pytest.raises(PdfInvalidPasswordError):
+            PdfDocumentSession.open(
+                restricted_pdf, password="wrong_pw", worker=worker, original_guard=guard
+            )
+
+        session = PdfDocumentSession.open(
+            restricted_pdf, password="user123", worker=worker, original_guard=guard
+        )
+        assert "user123" not in repr(session)
+        assert "user123" not in repr(session.snapshot())
+        src = session.sources[0]
+        assert src.capabilities.is_encrypted
+        assert not src.capabilities.can_modify
+        assert src.capabilities.blocking_reason is not None
+        assert "владельца" in src.capabilities.blocking_reason
+        assert not session.pages[0].form_fields[0].editable
+
+        rendered = session.render_page(session.pages[0].page_id, scale=1.0, worker=worker)
+        assert rendered.image.width > 0 and rendered.image.height > 0
+        thumbs = session.render_thumbnail_batch(0, 2, worker=worker)
+        assert len(thumbs.items) == 2
+
+        with pytest.raises(ValueError, match="владельца"):
+            export_edited_pdf(
+                session,
+                tmp_path / "blocked.pdf",
+                worker=worker,
+                original_guard=guard,
+            )
+
+        with pytest.raises(ValueError, match="владельца"):
+            session.unlock_source_owner(src.source_id, "user123", worker=worker)
+
+        unlocked_src = session.unlock_source_owner(src.source_id, "owner456", worker=worker)
+        assert unlocked_src.capabilities.can_modify
+        assert unlocked_src.capabilities.blocking_reason is None
+        assert "owner456" not in repr(session)
+        assert "owner456" not in repr(session.snapshot())
+        assert session.pages[0].form_fields[0].editable
+
+        session.set_form_field_value(session.pages[0].form_fields[0].field_id, "Владелец Петр")
+        session.add_text_overlay(
+            session.pages[0].page_id,
+            create_upright_text_overlay(
+                session.pages[0],
+                overlay_id="enc-txt",
+                display_x_pt=45,
+                display_y_pt=160,
+                display_width_pt=240,
+                display_height_pt=40,
+                text="Проверка шифрования",
+            ),
+        )
+
+        with pytest.raises(OriginalOverwriteError):
+            export_edited_pdf(
+                session,
+                restricted_pdf,
+                overwrite=True,
+                worker=worker,
+                original_guard=guard,
+                encryption_policy=ExportEncryptionSpec(mode="decrypt"),
+            )
+
+        out_retain = tmp_path / "out_retain.pdf"
+        export_edited_pdf(
+            session,
+            out_retain,
+            worker=worker,
+            original_guard=guard,
+            encryption_policy=ExportEncryptionSpec(mode="retain"),
+        )
+
+        out_decrypt = tmp_path / "out_decrypt.pdf"
+        export_edited_pdf(
+            session,
+            out_decrypt,
+            worker=worker,
+            original_guard=guard,
+            encryption_policy=ExportEncryptionSpec(mode="decrypt"),
+        )
+
+        out_new = tmp_path / "out_new.pdf"
+        export_edited_pdf(
+            session,
+            out_new,
+            worker=worker,
+            original_guard=guard,
+            encryption_policy=ExportEncryptionSpec(
+                mode="new_password", user_pw="newpass99", owner_pw="newowner99"
+            ),
+        )
+    finally:
+        worker.shutdown()
+
+    with pymupdf.open(out_retain) as r_doc:
+        assert r_doc.is_encrypted and r_doc.needs_pass
+        assert r_doc.authenticate("user123") == 2
+        assert "Владелец Петр" in r_doc[0].get_text("text", flags=0)
+        assert "Проверка шифрования" in r_doc[0].get_text()
+
+    with pymupdf.open(out_decrypt) as d_doc:
+        assert not d_doc.is_encrypted and not d_doc.needs_pass
+        assert "Владелец Петр" in d_doc[0].get_text("text", flags=0)
+        assert "Проверка шифрования" in d_doc[0].get_text()
+
+    with pymupdf.open(out_new) as n_doc:
+        assert n_doc.is_encrypted and n_doc.needs_pass
+        assert n_doc.authenticate("user123") == 0
+        assert n_doc.authenticate("owner456") == 0
+        assert n_doc.authenticate("newpass99") == 2
+        assert "Владелец Петр" in n_doc[0].get_text("text", flags=0)
+        assert "Проверка шифрования" in n_doc[0].get_text()
+
+    assert hashlib.sha256(restricted_pdf.read_bytes()).hexdigest() == orig_digest
+
+
+def test_non_destructive_page_reorder_rotate_delete_and_merge_with_different_passwords_and_forms(
+    tmp_path,
+):
+    # Source A: 3 pages (page 0 rotated+cropped), linked /Parent widgets on pages 0 & 2,
+    # duplicate field "shared_name" on page 2, attachment + TOC, encrypted with pwA.
+    src_a = tmp_path / "source_a.pdf"
+    da = pymupdf.open()
+    for idx in range(3):
+        pg = da.new_page(width=420, height=620)
+        pg.insert_text((55, 65), f"SRC_A_P{idx + 1}", fontsize=13)
+        if idx == 0:
+            pg.set_mediabox(pymupdf.Rect(20, 20, 420, 620))
+            pg.set_cropbox(pymupdf.Rect(40, 40, 400, 600))
+            pg.set_rotation(90)
+        if idx in (0, 2):
+            wl = pymupdf.Widget()
+            wl.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+            wl.field_name = "linked_id"
+            wl.rect = pymupdf.Rect(50, 90, 220, 120)
+            wl.field_value = "L-INIT"
+            pg.add_widget(wl)
+        if idx == 2:
+            wd = pymupdf.Widget()
+            wd.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+            wd.field_name = "shared_name"
+            wd.rect = pymupdf.Rect(50, 140, 240, 170)
+            wd.field_value = "InitA"
+            pg.add_widget(wd)
+    raw_a = da.tobytes()
+    da.close()
+    da2 = pymupdf.open(stream=raw_a, filetype="pdf")
+    w_a0 = next(w for w in da2[0].widgets() if w.field_name == "linked_id")
+    w_a2 = next(w for w in da2[2].widgets() if w.field_name == "linked_id")
+    w_dup_a = next(w for w in da2[2].widgets() if w.field_name == "shared_name")
+    parent_xref = da2.get_new_xref()
+    da2.update_object(
+        parent_xref,
+        f"<< /FT /Tx /T (linked_id) /V (L-INIT) /Kids [{w_a0.xref} 0 R {w_a2.xref} 0 R] >>",
+    )
+    for wx in (w_a0.xref, w_a2.xref):
+        da2.xref_set_key(wx, "Parent", f"{parent_xref} 0 R")
+        da2.xref_set_key(wx, "T", "null")
+        da2.xref_set_key(wx, "FT", "null")
+        da2.xref_set_key(wx, "V", "null")
+    da2.xref_set_key(
+        da2.pdf_catalog(), "AcroForm/Fields", f"[{parent_xref} 0 R {w_dup_a.xref} 0 R]"
+    )
+    da2.embfile_add("att.txt", b"attachment-data")
+    da2.set_toc([[1, "Раздел A", 1]])
+    da2.save(
+        src_a,
+        encryption=pymupdf.PDF_ENCRYPT_AES_256,
+        user_pw="pwA",
+        owner_pw="pwA_owner",
+        permissions=pymupdf.PDF_PERM_PRINT | pymupdf.PDF_PERM_MODIFY | pymupdf.PDF_PERM_ANNOTATE,
+    )
+    da2.close()
+
+    # Source B: 2 pages, duplicate field "shared_name" + checkbox, encrypted with pwB.
+    src_b = tmp_path / "source_b.pdf"
+    db = pymupdf.open()
+    pb0 = db.new_page(width=500, height=700)
+    pb0.insert_text((36, 40), "SRC_B_P1", fontsize=13)
+    wb_dup = pymupdf.Widget()
+    wb_dup.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+    wb_dup.field_name = "shared_name"
+    wb_dup.rect = pymupdf.Rect(50, 90, 240, 120)
+    wb_dup.field_value = "InitB"
+    pb0.add_widget(wb_dup)
+    wb_cb = pymupdf.Widget()
+    wb_cb.field_type = pymupdf.PDF_WIDGET_TYPE_CHECKBOX
+    wb_cb.field_name = "agree_b"
+    wb_cb.rect = pymupdf.Rect(50, 140, 74, 164)
+    wb_cb.field_value = False
+    pb0.add_widget(wb_cb)
+    pb1 = db.new_page(width=500, height=700)
+    pb1.insert_text((36, 40), "SRC_B_P2", fontsize=13)
+    db.save(
+        src_b,
+        encryption=pymupdf.PDF_ENCRYPT_AES_128,
+        user_pw="pwB",
+        owner_pw="pwB_owner",
+        permissions=pymupdf.PDF_PERM_PRINT | pymupdf.PDF_PERM_MODIFY | pymupdf.PDF_PERM_ANNOTATE,
+    )
+    db.close()
+
+    digest_a = hashlib.sha256(src_a.read_bytes()).hexdigest()
+    digest_b = hashlib.sha256(src_b.read_bytes()).hexdigest()
+
+    guard = OriginalGuard()
+    worker = PdfWorkerClient()
+    try:
+        session = PdfDocumentSession.open(
+            src_a, password="pwA", worker=worker, original_guard=guard
+        )
+        assert session.sources[0].capabilities.has_attachments
+        assert session.sources[0].capabilities.has_toc
+        assert len(session.render_thumbnail_batch(0, 3, worker=worker).items) == 3
+
+        cand_b, cand_pages = session.inspect_pdf_source(src_b, password="pwB", worker=worker)
+        merge_warnings = session.structural_loss_warnings(
+            action="merge", extra_capabilities=(cand_b.capabilities,)
+        )
+        assert any("вложения" in w for w in merge_warnings)
+        assert any("оглавление" in w for w in merge_warnings)
+        session.append_inspected_source(cand_b, cand_pages, password="pwB")
+
+        a0, a1, a2, b0, b1 = session.pages
+        assert session.page_count == 5
+
+        # Edit linked /Parent field on a0 (syncs to a2) and duplicate "shared_name" separately on A vs B.
+        f_link_a0 = next(f for f in a0.form_fields if f.field_name == "linked_id")
+        session.set_form_field_value(f_link_a0.field_id, "LINK-900")
+        assert (
+            next(
+                f for f in session.get_page(a2.page_id).form_fields if f.field_name == "linked_id"
+            ).value
+            == "LINK-900"
+        )
+
+        f_dup_a2 = next(
+            f for f in session.get_page(a2.page_id).form_fields if f.field_name == "shared_name"
+        )
+        f_dup_b0 = next(
+            f for f in session.get_page(b0.page_id).form_fields if f.field_name == "shared_name"
+        )
+        f_cb_b0 = next(
+            f for f in session.get_page(b0.page_id).form_fields if f.field_name == "agree_b"
+        )
+        session.set_form_field_value(f_dup_a2.field_id, "Поле-А")
+        session.set_form_field_value(f_dup_b0.field_id, "Поле-Б")
+        session.toggle_checkbox_field(f_cb_b0.field_id)
+
+        # Rotate a0 and place upright text overlay on rotated+cropped page a0.
+        a0_rot = session.rotate_page(a0.page_id, turns=1)
+        assert a0_rot.effective_rotation == 180
+        session.add_text_overlay(
+            a0.page_id,
+            create_upright_text_overlay(
+                a0_rot,
+                overlay_id="rot-ov",
+                display_x_pt=60,
+                display_y_pt=200,
+                display_width_pt=200,
+                display_height_pt=45,
+                text="Поверх поворота",
+            ),
+        )
+
+        # Delete a1 and reorder pages -> [b0, a2, a0, b1].
+        next_sel = session.delete_page(a1.page_id)
+        assert next_sel == a2.page_id
+        session.reorder_pages([b0.page_id, a2.page_id, a0.page_id, b1.page_id])
+        assert [pg.page_id for pg in session.pages] == [
+            b0.page_id,
+            a2.page_id,
+            a0.page_id,
+            b1.page_id,
+        ]
+
+        enc_status = session.encryption_export_status()
+        assert enc_status.any_encrypted and not enc_status.single_encrypted
+        assert enc_status.requires_explicit_choice
+
+        # Auto or retain encryption policy must refuse incompatible multi-source merge.
+        with pytest.raises(ValueError):
+            export_edited_pdf(
+                session, tmp_path / "fail_auto.pdf", worker=worker, original_guard=guard
+            )
+        with pytest.raises(ValueError):
+            export_edited_pdf(
+                session,
+                tmp_path / "fail_retain.pdf",
+                worker=worker,
+                original_guard=guard,
+                encryption_policy=ExportEncryptionSpec(mode="retain"),
+            )
+
+        out_dec = tmp_path / "merged_decrypt.pdf"
+        export_edited_pdf(
+            session,
+            out_dec,
+            worker=worker,
+            original_guard=guard,
+            encryption_policy=ExportEncryptionSpec(mode="decrypt"),
+        )
+
+        out_new = tmp_path / "merged_new_pw.pdf"
+        export_edited_pdf(
+            session,
+            out_new,
+            worker=worker,
+            original_guard=guard,
+            encryption_policy=ExportEncryptionSpec(mode="new_password", user_pw="merged77"),
+        )
+
+        # Deleting all pages from Source B keeps OriginalGuard protection on src_b.
+        session.delete_page(b0.page_id)
+        session.delete_page(b1.page_id)
+        session.delete_page(a2.page_id)
+        assert session.page_count == 1
+        with pytest.raises(ValueError, match="последнюю"):
+            session.delete_page(a0.page_id)
+        with pytest.raises(OriginalOverwriteError):
+            export_edited_pdf(
+                session,
+                src_b,
+                overwrite=True,
+                worker=worker,
+                original_guard=guard,
+                encryption_policy=ExportEncryptionSpec(mode="decrypt"),
+            )
+    finally:
+        worker.shutdown()
+
+    with pymupdf.open(out_dec) as mdoc:
+        assert not mdoc.is_encrypted
+        assert mdoc.page_count == 4
+        texts = [pg.get_text() for pg in mdoc]
+        assert "SRC_B_P1" in texts[0]
+        assert "SRC_A_P3" in texts[1]
+        assert "SRC_A_P1" in texts[2] and "Поверх поворота" in texts[2]
+        assert "SRC_B_P2" in texts[3]
+        assert all("SRC_A_P2" not in t for t in texts)
+        assert mdoc[2].rotation == 180
+
+        w0 = list(mdoc[0].widgets() or ())
+        w1 = list(mdoc[1].widgets() or ())
+        w2 = list(mdoc[2].widgets() or ())
+        assert w0[0].field_value == "Поле-Б"
+        assert w0[1].field_value not in ("Off", "", False)
+        assert w1[0].field_value == "LINK-900"
+        assert w1[1].field_value == "Поле-А"
+        assert w2[0].field_value == "LINK-900"
+
+    with pymupdf.open(out_new) as npw:
+        assert npw.is_encrypted and npw.needs_pass
+        assert npw.authenticate("pwA") == 0
+        assert npw.authenticate("merged77") in (2, 4, 6)
+        assert npw.page_count == 4
+
+    assert hashlib.sha256(src_a.read_bytes()).hexdigest() == digest_a
+    assert hashlib.sha256(src_b.read_bytes()).hexdigest() == digest_b

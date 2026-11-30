@@ -32,6 +32,7 @@ class PdfTaskBridge(QObject):
 
     success = Signal(object)
     error = Signal(str)
+    error_exception = Signal(object)
     cancelled = Signal()
     finished = Signal()
 
@@ -51,6 +52,7 @@ def dispatch_pdf_request(
         bridge.finished.emit()
 
     def on_error(exc: Exception) -> None:
+        bridge.error_exception.emit(exc)
         bridge.error.emit(str(exc) or "Не удалось выполнить операцию с PDF.")
         bridge.finished.emit()
 

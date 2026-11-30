@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import threading
 from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 from datetime import date
 from io import BytesIO
 from math import ceil, isfinite
@@ -35,6 +36,9 @@ from .geometry import (
 from .pdf_worker import (
     DEFAULT_THUMBNAIL_BATCH_SIZE,
     ExportEditedPdfRequest,
+    ExportEncryptionSpec,
+    ExportPagePlanItem,
+    ExportSourceSpec,
     FormFieldUpdateInstruction,
     ImageOverlayInstruction,
     InkOverlayInstruction,
@@ -728,6 +732,17 @@ class PdfPageState:
 
 
 @dataclass(frozen=True)
+class PdfEncryptionStatus:
+    """Resolved export encryption status for the currently active session pages."""
+
+    any_encrypted: bool
+    single_encrypted: bool
+    requires_explicit_choice: bool
+    encrypted_source_names: tuple[str, ...] = ()
+    encryption_descriptions: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class PdfSessionSnapshot:
     """Immutable revision snapshot of a ``PdfDocumentSession`` for background export/save."""
 
@@ -735,6 +750,7 @@ class PdfSessionSnapshot:
     revision: int
     sources: tuple[tuple[str, PdfSource], ...]
     pages: tuple[PdfPageState, ...]
+    credentials: tuple[tuple[str, str], ...] = dataclass_field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -1055,12 +1071,14 @@ class PdfDocumentSession:
         session_generation: int,
         sources: dict[str, PdfSource],
         pages: list[PdfPageState],
+        credentials: dict[str, str] | None = None,
         original_guard: OriginalGuard | None = None,
     ):
         self.session_generation = int(session_generation)
         self.revision = 1
         self._sources: dict[str, PdfSource] = dict(sources)
         self._pages: list[PdfPageState] = list(pages)
+        self._credentials: dict[str, str] = dict(credentials or {})
         self._original_guard = (
             original_guard if original_guard is not None else get_default_original_guard()
         )
@@ -1071,6 +1089,7 @@ class PdfDocumentSession:
         cls,
         path: str | Path,
         *,
+        password: str | None = None,
         worker: PdfWorkerClient | None = None,
         original_guard: OriginalGuard | None = None,
     ) -> "PdfDocumentSession":
@@ -1085,7 +1104,7 @@ class PdfDocumentSession:
         session_gen = _next_session_generation()
         client = worker if worker is not None else get_default_pdf_worker()
         info: PdfDetailedInfo = client.inspect_pdf_detailed(
-            resolved, session_id=session_gen, revision=1
+            resolved, password=password, session_id=session_gen, revision=1
         )
         source_id = _next_source_id()
         source = PdfSource(
@@ -1109,16 +1128,28 @@ class PdfDocumentSession:
             )
             for page_info in info.pages
         ]
+        creds = {source_id: password} if password is not None else {}
         return cls(
             session_generation=session_gen,
             sources={source_id: source},
             pages=pages,
+            credentials=creds,
             original_guard=guard,
         )
 
     @property
     def sources(self) -> tuple[PdfSource, ...]:
         return tuple(self._sources.values())
+
+    @property
+    def active_sources(self) -> tuple[PdfSource, ...]:
+        seen: set[str] = set()
+        active: list[PdfSource] = []
+        for page in self._pages:
+            if page.source_id not in seen:
+                seen.add(page.source_id)
+                active.append(self._sources[page.source_id])
+        return tuple(active)
 
     @property
     def pages(self) -> tuple[PdfPageState, ...]:
@@ -1132,7 +1163,7 @@ class PdfDocumentSession:
     def limitations(self) -> tuple[str, ...]:
         seen: set[str] = set()
         notes: list[str] = []
-        for source in self._sources.values():
+        for source in self.active_sources:
             if (
                 source.capabilities.blocking_reason
                 and source.capabilities.blocking_reason not in seen
@@ -1144,6 +1175,124 @@ class PdfDocumentSession:
                     seen.add(warning)
                     notes.append(warning)
         return tuple(notes)
+
+    def get_source_password(self, source_id: str) -> str | None:
+        if source_id not in self._sources:
+            raise KeyError(f"Источник PDF {source_id!r} не найден в сессии.")
+        return self._credentials.get(source_id)
+
+    def apply_inspected_source_unlock(
+        self,
+        source_id: str,
+        info: PdfDetailedInfo,
+        password: str,
+    ) -> PdfSource:
+        """Apply owner-unlocked inspection capabilities and credentials to an open source."""
+        source = self.get_source(source_id)
+        if source.capabilities.is_encrypted and info.capabilities.auth_level not in (4, 6):
+            raise ValueError(
+                "Введённый пароль не предоставляет прав владельца для изменения этого PDF."
+            )
+        updated_source = replace(source, capabilities=info.capabilities)
+        self._sources[source_id] = updated_source
+        self._credentials[source_id] = password
+        new_pages: list[PdfPageState] = []
+        for page in self._pages:
+            if page.source_id != source_id:
+                new_pages.append(page)
+                continue
+            rebuilt_fields = build_page_form_fields(
+                source_id, page.original_page_index, info.form_fields
+            )
+            new_pages.append(replace(page, form_fields=rebuilt_fields))
+        self._pages = new_pages
+        self.revision += 1
+        return updated_source
+
+    def unlock_source_owner(
+        self,
+        source_id: str,
+        password: str,
+        *,
+        worker: PdfWorkerClient | None = None,
+    ) -> PdfSource:
+        """Re-inspect an already opened encrypted source with an owner password."""
+        source = self.get_source(source_id)
+        self._original_guard.validate_source(source.path, expected=source.fingerprint)
+        client = worker if worker is not None else get_default_pdf_worker()
+        info: PdfDetailedInfo = client.inspect_pdf_detailed(
+            source.path,
+            password=password,
+            session_id=self.session_generation,
+            revision=self.revision,
+        )
+        return self.apply_inspected_source_unlock(source_id, info, password)
+
+    @property
+    def is_structurally_modified(self) -> bool:
+        active = self.active_sources
+        if len(active) != 1 or not self._pages:
+            return True
+        primary = active[0]
+        return [p.original_page_index for p in self._pages] != list(range(primary.page_count))
+
+    def structural_loss_warnings(
+        self,
+        *,
+        action: str = "edit",
+        extra_capabilities: tuple[PdfDocumentCapabilities, ...] = (),
+    ) -> tuple[str, ...]:
+        """Return Russian warnings if structural edits may strip or alter document features."""
+        all_caps = [src.capabilities for src in self.active_sources] + list(extra_capabilities)
+        warnings: list[str] = []
+        is_merge = action == "merge" or len(self.active_sources) > 1 or bool(extra_capabilities)
+        if any(caps.has_signatures for caps in all_caps):
+            warnings.append(
+                "При изменении порядка, удалении или объединении страниц цифровые подписи "
+                "не сохранят юридическую действительность."
+            )
+        if any(caps.has_attachments for caps in all_caps):
+            warnings.append(
+                "При изменении порядка, удалении или объединении страниц встроенные вложения "
+                "исходного PDF не переносятся в сохранённый документ."
+            )
+        if is_merge and any(caps.has_toc for caps in all_caps):
+            warnings.append(
+                "При объединении нескольких PDF оглавление (закладки) не объединяется автоматически."
+            )
+        return tuple(warnings)
+
+    def encryption_export_status(self) -> PdfEncryptionStatus:
+        active = self.active_sources
+        encrypted = [src for src in active if src.capabilities.is_encrypted]
+        any_encrypted = bool(encrypted)
+        single_encrypted = len(active) == 1 and len(encrypted) == 1
+        requires_explicit_choice = len(active) > 1 and any_encrypted
+        descs: list[str] = []
+        for src in encrypted:
+            desc = src.capabilities.encryption_desc or "Шифрование PDF"
+            if desc not in descs:
+                descs.append(desc)
+        return PdfEncryptionStatus(
+            any_encrypted=any_encrypted,
+            single_encrypted=single_encrypted,
+            requires_explicit_choice=requires_explicit_choice,
+            encrypted_source_names=tuple(src.path.name for src in encrypted),
+            encryption_descriptions=tuple(descs),
+        )
+
+    def replace_pages(self, pages: tuple[PdfPageState, ...] | list[PdfPageState]) -> None:
+        if not pages:
+            raise ValueError("Документ должен содержать хотя бы одну страницу.")
+        seen_ids: set[str] = set()
+        for page in pages:
+            if page.source_id not in self._sources:
+                raise KeyError(f"Источник PDF {page.source_id!r} не найден в сессии.")
+            if page.page_id in seen_ids:
+                raise ValueError(f"Повторяющийся идентификатор страницы: {page.page_id!r}.")
+            seen_ids.add(page.page_id)
+        self._pages = list(pages)
+        self.revision += 1
 
     def next_overlay_id(self, prefix: str = "txt") -> str:
         self._overlay_seq += 1
@@ -1300,12 +1449,127 @@ class PdfDocumentSession:
         self.revision += 1
         return updated
 
+    def move_page(self, page_id: str, new_index: int) -> int:
+        old_idx = self._find_page_index(page_id)
+        if not (0 <= new_index < len(self._pages)):
+            raise ValueError("Целевая позиция страницы находится за пределами документа.")
+        if old_idx == new_index:
+            return new_index
+        page = self._pages.pop(old_idx)
+        self._pages.insert(new_index, page)
+        self.revision += 1
+        return new_index
+
+    def reorder_pages(self, page_ids: list[str] | tuple[str, ...]) -> None:
+        ordered_ids = list(page_ids)
+        if len(ordered_ids) != len(self._pages) or len(set(ordered_ids)) != len(self._pages):
+            raise ValueError(
+                "Новый порядок страниц должен содержать каждую текущую страницу ровно один раз."
+            )
+        by_id = {page.page_id: page for page in self._pages}
+        try:
+            reordered = [by_id[pid] for pid in ordered_ids]
+        except KeyError as exc:
+            raise ValueError("Новый порядок ссылается на неизвестную страницу.") from exc
+        if [p.page_id for p in reordered] == [p.page_id for p in self._pages]:
+            return
+        self._pages = reordered
+        self.revision += 1
+
+    def delete_page(self, page_id: str) -> str:
+        if len(self._pages) <= 1:
+            raise ValueError("Нельзя удалить последнюю оставшуюся страницу документа.")
+        idx = self._find_page_index(page_id)
+        self._pages.pop(idx)
+        # Keep the deleted page's source and OriginalGuard protection registered for Undo and safety.
+        self.revision += 1
+        next_idx = min(idx, len(self._pages) - 1)
+        return self._pages[next_idx].page_id
+
+    def inspect_pdf_source(
+        self,
+        path: str | Path,
+        *,
+        password: str | None = None,
+        worker: PdfWorkerClient | None = None,
+    ) -> tuple[PdfSource, tuple[PdfPageState, ...]]:
+        target = Path(path)
+        if not target.is_file():
+            raise ValueError(f"Файл PDF не найден: «{target.name}».")
+        resolved = target.resolve()
+        fp = fingerprint_file(resolved)
+        self._original_guard.record_fingerprint(fp)
+        client = worker if worker is not None else get_default_pdf_worker()
+        info: PdfDetailedInfo = client.inspect_pdf_detailed(
+            resolved,
+            password=password,
+            session_id=self.session_generation,
+            revision=self.revision,
+        )
+        source_id = _next_source_id()
+        source = PdfSource(
+            source_id=source_id,
+            path=resolved,
+            fingerprint=fp,
+            page_count=info.page_count,
+            capabilities=info.capabilities,
+        )
+        new_pages = tuple(
+            PdfPageState(
+                page_id=_next_page_id(),
+                source_id=source_id,
+                original_page_index=page_info.page_index,
+                geometry=page_info,
+                extra_turns=0,
+                overlays=(),
+                form_fields=build_page_form_fields(
+                    source_id, page_info.page_index, info.form_fields
+                ),
+            )
+            for page_info in info.pages
+        )
+        return source, new_pages
+
+    def append_inspected_source(
+        self,
+        source: PdfSource,
+        new_pages: tuple[PdfPageState, ...],
+        *,
+        password: str | None = None,
+        insert_at: int | None = None,
+    ) -> tuple[PdfPageState, ...]:
+        if source.source_id in self._sources:
+            raise ValueError(f"Источник PDF {source.source_id!r} уже зарегистрирован в сессии.")
+        self._original_guard.record_fingerprint(source.fingerprint)
+        self._sources[source.source_id] = source
+        if password is not None:
+            self._credentials[source.source_id] = password
+        pos = (
+            len(self._pages) if insert_at is None else max(0, min(int(insert_at), len(self._pages)))
+        )
+        self._pages[pos:pos] = list(new_pages)
+        self.revision += 1
+        return new_pages
+
+    def merge_pdf(
+        self,
+        path: str | Path,
+        *,
+        password: str | None = None,
+        worker: PdfWorkerClient | None = None,
+        insert_at: int | None = None,
+    ) -> tuple[PdfSource, tuple[PdfPageState, ...]]:
+        source, new_pages = self.inspect_pdf_source(path, password=password, worker=worker)
+        self.append_inspected_source(source, new_pages, password=password, insert_at=insert_at)
+        return source, new_pages
+
     def snapshot(self) -> PdfSessionSnapshot:
         return PdfSessionSnapshot(
             session_generation=self.session_generation,
             revision=self.revision,
             sources=tuple(self._sources.items()),
             pages=tuple(self._pages),
+            credentials=tuple(self._credentials.items()),
         )
 
     def is_render_fresh(self, result: RenderResult) -> bool:
@@ -1336,6 +1600,7 @@ class PdfDocumentSession:
             page.original_page_index,
             scale=scale,
             extra_turns=page.extra_turns,
+            password=self._credentials.get(source.source_id),
             session_id=self.session_generation,
             revision=req_revision,
         )
@@ -1367,6 +1632,7 @@ class PdfDocumentSession:
         req_session_gen = self.session_generation
         req_extra_turns = page.extra_turns
         req_scale = float(scale)
+        req_password = self._credentials.get(source.source_id)
 
         def _wrapped_done(image: RenderedImage) -> None:
             if on_done is not None:
@@ -1388,6 +1654,7 @@ class PdfDocumentSession:
                 page.original_page_index,
                 scale=req_scale,
                 extra_turns=req_extra_turns,
+                password=req_password,
                 session_id=req_session_gen,
                 revision=req_revision,
             ),
@@ -1423,6 +1690,7 @@ class PdfDocumentSession:
                 count=count,
                 max_width=max_width,
                 max_height=max_height,
+                password=self._credentials.get(source.source_id),
                 session_id=self.session_generation,
                 revision=self.revision,
             )
@@ -1437,15 +1705,12 @@ def export_edited_pdf(
     worker: PdfWorkerClient | None = None,
     original_guard: OriginalGuard | None = None,
     subset_fonts: bool = True,
+    encryption_policy: ExportEncryptionSpec | None = None,
 ) -> Path:
     """Validate snapshot, sources, and overlays, then safely export edited vector PDF via T-19."""
     snap = session if isinstance(session, PdfSessionSnapshot) else session.snapshot()
     if not snap.sources or not snap.pages:
         raise ValueError("Нет открытого PDF для сохранения.")
-    if len(snap.sources) > 1:
-        raise ValueError(
-            "Объединение нескольких источников в одном экспорте выполняется на следующем этапе."
-        )
 
     if original_guard is not None:
         guard = original_guard
@@ -1453,31 +1718,57 @@ def export_edited_pdf(
         guard = session._original_guard
     else:
         guard = get_default_original_guard()
-    source = snap.sources[0][1]
+
+    sources_by_id = dict(snap.sources)
     for _, src in snap.sources:
         guard.record_fingerprint(src.fingerprint)
         guard.validate_source(src.path, expected=src.fingerprint)
-        if src.capabilities.blocking_reason is not None:
-            raise ValueError(src.capabilities.blocking_reason)
 
-    page_rotations: list[tuple[int, int]] = []
+    active_sources_map: dict[str, PdfSource] = {}
+    for page in snap.pages:
+        if page.source_id not in sources_by_id:
+            raise KeyError(f"Источник PDF {page.source_id!r} не найден в снимке сессии.")
+        if page.source_id not in active_sources_map:
+            src = sources_by_id[page.source_id]
+            if src.capabilities.blocking_reason is not None:
+                raise ValueError(src.capabilities.blocking_reason)
+            active_sources_map[page.source_id] = src
+
+    cred_map = dict(snap.credentials)
+    export_sources = tuple(
+        ExportSourceSpec(
+            source_id=src_id,
+            path=str(src.path),
+            password=cred_map.get(src_id),
+        )
+        for src_id, src in active_sources_map.items()
+    )
+    first_active = next(iter(active_sources_map.values()))
+
+    page_plan: list[ExportPagePlanItem] = []
     overlay_instructions: list[PdfOverlayInstruction] = []
     form_updates: list[FormFieldUpdateInstruction] = []
-    for page in snap.pages:
-        if page.extra_turns % 4:
-            page_rotations.append((page.original_page_index, page.extra_turns % 4))
-        for field in page.form_fields:
-            if not field.editable or not field.is_modified:
+    for out_idx, page in enumerate(snap.pages):
+        page_plan.append(
+            ExportPagePlanItem(
+                source_id=page.source_id,
+                original_page_index=page.original_page_index,
+                extra_turns=page.extra_turns % 4,
+            )
+        )
+        for field_state in page.form_fields:
+            if not field_state.editable or not field_state.is_modified:
                 continue
             form_updates.append(
                 FormFieldUpdateInstruction(
-                    page_index=page.original_page_index,
-                    widget_xref=field.widget_xref,
-                    field_name=field.field_name,
-                    field_kind=field.field_kind,
-                    value=field.value,
-                    on_state=field.on_state,
-                    off_state=field.off_state,
+                    page_index=out_idx,
+                    widget_xref=field_state.widget_xref,
+                    widget_index=field_state.widget_index,
+                    field_name=field_state.field_name,
+                    field_kind=field_state.field_kind,
+                    value=field_state.value,
+                    on_state=field_state.on_state,
+                    off_state=field_state.off_state,
                 )
             )
         for ov in ordered_page_overlays(page.overlays):
@@ -1485,7 +1776,7 @@ def export_edited_pdf(
             if isinstance(ov, PdfImageOverlay):
                 overlay_instructions.append(
                     ImageOverlayInstruction(
-                        page_index=page.original_page_index,
+                        page_index=out_idx,
                         x_pt=ov.x_pt,
                         y_pt=ov.y_pt,
                         width_pt=ov.width_pt,
@@ -1501,7 +1792,7 @@ def export_edited_pdf(
             if isinstance(ov, PdfWhiteoutOverlay):
                 overlay_instructions.append(
                     WhiteoutOverlayInstruction(
-                        page_index=page.original_page_index,
+                        page_index=out_idx,
                         x_pt=ov.x_pt,
                         y_pt=ov.y_pt,
                         width_pt=ov.width_pt,
@@ -1512,7 +1803,7 @@ def export_edited_pdf(
             elif isinstance(ov, PdfTextOverlay):
                 overlay_instructions.append(
                     TextOverlayInstruction(
-                        page_index=page.original_page_index,
+                        page_index=out_idx,
                         x_pt=ov.x_pt,
                         y_pt=ov.y_pt,
                         width_pt=ov.width_pt,
@@ -1529,7 +1820,7 @@ def export_edited_pdf(
             elif isinstance(ov, PdfStampOverlay):
                 overlay_instructions.append(
                     StampOverlayInstruction(
-                        page_index=page.original_page_index,
+                        page_index=out_idx,
                         x_pt=ov.x_pt,
                         y_pt=ov.y_pt,
                         width_pt=ov.width_pt,
@@ -1545,7 +1836,7 @@ def export_edited_pdf(
             elif isinstance(ov, PdfInkOverlay):
                 overlay_instructions.append(
                     InkOverlayInstruction(
-                        page_index=page.original_page_index,
+                        page_index=out_idx,
                         strokes_pt=ov.strokes_pt,
                         stroke_width_pt=ov.stroke_width_pt,
                         color_rgb=color_rgb,
@@ -1560,11 +1851,16 @@ def export_edited_pdf(
     def writer_fn(staging_path: Path) -> None:
         info = client.export_edited_pdf(
             ExportEditedPdfRequest(
-                source_path=str(source.path),
+                source_path=str(first_active.path),
                 output_path=str(staging_path),
-                page_rotations=tuple(page_rotations),
+                source_password=cred_map.get(first_active.source_id),
+                sources=export_sources,
+                page_plan=tuple(page_plan),
                 overlays=tuple(overlay_instructions),
                 form_updates=tuple(form_updates),
+                encryption=(
+                    encryption_policy if encryption_policy is not None else ExportEncryptionSpec()
+                ),
                 subset_fonts=bool(subset_fonts),
                 session_id=snap.session_generation,
                 revision=snap.revision,

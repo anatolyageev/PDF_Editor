@@ -11,11 +11,12 @@ from __future__ import annotations
 import atexit
 import collections
 import concurrent.futures
+import contextlib
 import multiprocessing
 import os
 import re
 import threading
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from io import BytesIO
 from math import isfinite
 from pathlib import Path
@@ -37,6 +38,14 @@ class RequestCancelledError(Exception):
 
 class PdfWorkerCrashError(RuntimeError):
     """Raised when the isolated PDF child process terminates unexpectedly."""
+
+
+class PdfPasswordRequiredError(ValueError):
+    """Raised when opening a PDF requires a user password."""
+
+
+class PdfInvalidPasswordError(ValueError):
+    """Raised when a supplied PDF user or owner password fails authentication."""
 
 
 class ByteLRUCache:
@@ -151,6 +160,7 @@ class ThumbnailBatchRequest:
     count: int
     max_width: int = 180
     max_height: int = 140
+    password: str | None = field(default=None, repr=False)
     request_id: int = 0
     session_id: int = 0
     revision: int = 0
@@ -187,6 +197,10 @@ class PdfDocumentCapabilities:
     can_modify: bool = True
     warnings: tuple[str, ...] = ()
     blocking_reason: str | None = None
+    encryption_desc: str | None = None
+    auth_level: int = 1
+    has_toc: bool = False
+    has_attachments: bool = False
 
 
 @dataclass(frozen=True)
@@ -235,6 +249,7 @@ class ValidatePdfRequest:
 @dataclass(frozen=True)
 class InspectPdfDetailedRequest:
     path: str
+    password: str | None = field(default=None, repr=False)
     request_id: int = 0
     session_id: int = 0
     revision: int = 0
@@ -246,6 +261,7 @@ class RenderEditorPageRequest:
     page: int
     scale: float = 1.5
     extra_turns: int = 0
+    password: str | None = field(default=None, repr=False)
     request_id: int = 0
     session_id: int = 0
     revision: int = 0
@@ -331,6 +347,30 @@ class FormFieldUpdateInstruction:
     value: str
     on_state: str | None = None
     off_state: str = "Off"
+    widget_index: int = -1
+
+
+@dataclass(frozen=True)
+class ExportSourceSpec:
+    source_id: str
+    path: str
+    password: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
+class ExportPagePlanItem:
+    source_id: str
+    original_page_index: int
+    extra_turns: int = 0
+
+
+@dataclass(frozen=True)
+class ExportEncryptionSpec:
+    mode: str = "auto"
+    user_pw: str = field(default="", repr=False)
+    owner_pw: str = field(default="", repr=False)
+    algorithm: str = "aes256"
+    permissions: int | None = None
 
 
 @dataclass(frozen=True)
@@ -341,6 +381,10 @@ class ExportEditedPdfRequest:
     text_overlays: tuple[TextOverlayInstruction, ...] = ()
     overlays: tuple[PdfOverlayInstruction, ...] = ()
     form_updates: tuple[FormFieldUpdateInstruction, ...] = ()
+    source_password: str | None = field(default=None, repr=False)
+    sources: tuple[ExportSourceSpec, ...] = ()
+    page_plan: tuple[ExportPagePlanItem, ...] = ()
+    encryption: ExportEncryptionSpec = ExportEncryptionSpec()
     subset_fonts: bool = True
     request_id: int = 0
     session_id: int = 0
@@ -362,20 +406,39 @@ class WorkerResponse:
     worker_pid: int = 0
 
 
-def _open_pdf_in_worker(pymupdf_mod: Any, path: str):
+@contextlib.contextmanager
+def _open_pdf_in_worker(pymupdf_mod: Any, path: str, *, password: str | None = None):
     try:
         doc = pymupdf_mod.open(path)
     except Exception as exc:
         raise ValueError(
             "Не удалось прочитать PDF: файл повреждён или имеет неверный формат."
         ) from exc
-    if doc.needs_pass:
+    try:
+        enc_desc = (doc.metadata or {}).get("encryption") or None
+        was_encrypted = bool(doc.is_encrypted) or bool(doc.needs_pass) or bool(enc_desc)
+        if doc.needs_pass:
+            if password is None:
+                raise PdfPasswordRequiredError("PDF защищён паролем. Введите пароль для открытия.")
+            auth_level = int(doc.authenticate(password))
+            if auth_level == 0:
+                raise PdfInvalidPasswordError(
+                    "Неверный пароль PDF. Проверьте пароль и повторите попытку."
+                )
+        elif password:
+            auth_level = int(doc.authenticate(password))
+            if auth_level == 0:
+                raise PdfInvalidPasswordError(
+                    "Неверный пароль владельца PDF. Проверьте пароль и повторите попытку."
+                )
+        else:
+            auth_level = 1
+
+        if doc.page_count == 0:
+            raise ValueError("PDF не содержит страниц.")
+        yield doc, auth_level, was_encrypted
+    finally:
         doc.close()
-        raise ValueError("PDF защищён паролем. Откройте локальную копию без парольной защиты.")
-    if doc.page_count == 0:
-        doc.close()
-        raise ValueError("PDF не содержит страниц.")
-    return doc
 
 
 def _validate_page_rect(rect: Any) -> None:
@@ -441,7 +504,13 @@ def _normalize_widget_value(raw_val: Any, kind: str, on_state: str | None) -> st
     return str(raw_val)
 
 
-def _inspect_capabilities(pymupdf_mod: Any, doc: Any) -> PdfDocumentCapabilities:
+def _inspect_capabilities(
+    pymupdf_mod: Any,
+    doc: Any,
+    *,
+    auth_level: int = 1,
+    was_encrypted: bool = False,
+) -> PdfDocumentCapabilities:
     has_signatures = False
     try:
         if int(doc.get_sigflags()) > 0:
@@ -481,11 +550,23 @@ def _inspect_capabilities(pymupdf_mod: Any, doc: Any) -> PdfDocumentCapabilities
         or _xref_present(doc, "OpenAction/JS")
     )
     has_forms = bool(getattr(doc, "is_form_pdf", False))
-    is_encrypted = bool(getattr(doc, "is_encrypted", False))
+    encryption_desc = (doc.metadata or {}).get("encryption") or None
+    is_encrypted = bool(was_encrypted or encryption_desc or getattr(doc, "is_encrypted", False))
+    is_owner = auth_level in (4, 6)
     can_modify = True
-    if is_encrypted:
+    if is_encrypted and not is_owner:
         perms = int(getattr(doc, "permissions", 0))
         can_modify = bool(perms & (pymupdf_mod.PDF_PERM_MODIFY | pymupdf_mod.PDF_PERM_ANNOTATE))
+    has_toc = False
+    try:
+        has_toc = bool(doc.get_toc())
+    except Exception:
+        pass
+    has_attachments = False
+    try:
+        has_attachments = int(doc.embfile_count()) > 0
+    except Exception:
+        pass
 
     warnings: list[str] = []
     if has_signatures:
@@ -506,7 +587,12 @@ def _inspect_capabilities(pymupdf_mod: Any, doc: Any) -> PdfDocumentCapabilities
         )
 
     blocking_reason = (
-        None if can_modify else "Права доступа PDF запрещают внесение изменений в этот документ."
+        None
+        if can_modify
+        else (
+            "Права доступа этого защищённого PDF запрещают внесение изменений "
+            "(требуется пароль владельца)."
+        )
     )
     return PdfDocumentCapabilities(
         has_signatures=has_signatures,
@@ -518,6 +604,10 @@ def _inspect_capabilities(pymupdf_mod: Any, doc: Any) -> PdfDocumentCapabilities
         can_modify=can_modify,
         warnings=tuple(warnings),
         blocking_reason=blocking_reason,
+        encryption_desc=str(encryption_desc) if encryption_desc else None,
+        auth_level=int(auth_level),
+        has_toc=has_toc,
+        has_attachments=has_attachments,
     )
 
 
@@ -530,6 +620,12 @@ def _widget_edit_policy(
     has_javascript: bool,
     on_state: str | None,
 ) -> tuple[bool, str | None]:
+    if not caps.can_modify:
+        return (
+            False,
+            caps.blocking_reason
+            or "Права доступа PDF запрещают изменение полей формы (требуется пароль владельца).",
+        )
     if caps.has_xfa:
         return False, "Поля XFA-форм открыты только для чтения и не изменяются."
     if field_kind == "signature":
@@ -656,9 +752,76 @@ def _inspect_form_fields(
     return tuple(fields)
 
 
+def _resolve_export_encryption_kwargs(
+    pymupdf_mod: Any,
+    enc: ExportEncryptionSpec,
+    *,
+    any_encrypted: bool,
+    single_encrypted: bool,
+    single_password: str | None,
+) -> tuple[dict[str, Any], str | None, bool]:
+    """Resolve PyMuPDF save encryption kwargs, reopen password, and expected encrypted state."""
+    mode = enc.mode
+    if mode not in ("auto", "retain", "decrypt", "new_password"):
+        raise ValueError(f"Неизвестный режим шифрования при сохранении PDF: {mode!r}.")
+
+    if mode == "auto":
+        if not any_encrypted:
+            return {"encryption": pymupdf_mod.PDF_ENCRYPT_NONE}, None, False
+        if single_encrypted:
+            return {"encryption": pymupdf_mod.PDF_ENCRYPT_KEEP}, single_password, True
+        raise ValueError(
+            "Объединённые PDF имеют несовместимые настройки шифрования: "
+            "явно выберите снятие защиты или задайте новый пароль."
+        )
+
+    if mode == "retain":
+        if not single_encrypted:
+            raise ValueError(
+                "Сохранить исходную защиту можно только при сохранении одного защищённого PDF; "
+                "для объединённого документа выберите снятие защиты или новый пароль."
+            )
+        return {"encryption": pymupdf_mod.PDF_ENCRYPT_KEEP}, single_password, True
+
+    if mode == "decrypt":
+        return {"encryption": pymupdf_mod.PDF_ENCRYPT_NONE}, None, False
+
+    user_pw = enc.user_pw
+    if not isinstance(user_pw, str) or not user_pw:
+        raise ValueError("Введите новый пароль пользователя для защиты сохраняемого PDF.")
+    if enc.algorithm == "aes256":
+        alg = pymupdf_mod.PDF_ENCRYPT_AES_256
+    elif enc.algorithm == "aes128":
+        alg = pymupdf_mod.PDF_ENCRYPT_AES_128
+    else:
+        raise ValueError(f"Неподдерживаемый алгоритм шифрования PDF: {enc.algorithm!r}.")
+    owner_pw = enc.owner_pw if isinstance(enc.owner_pw, str) and enc.owner_pw else user_pw
+    perms = (
+        int(enc.permissions)
+        if enc.permissions is not None
+        else (
+            pymupdf_mod.PDF_PERM_PRINT
+            | pymupdf_mod.PDF_PERM_MODIFY
+            | pymupdf_mod.PDF_PERM_ANNOTATE
+            | pymupdf_mod.PDF_PERM_COPY
+            | pymupdf_mod.PDF_PERM_ACCESSIBILITY
+        )
+    )
+    return (
+        {
+            "encryption": alg,
+            "user_pw": user_pw,
+            "owner_pw": owner_pw,
+            "permissions": perms,
+        },
+        user_pw,
+        True,
+    )
+
+
 def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
     if isinstance(req, InspectPdfRequest):
-        with _open_pdf_in_worker(pymupdf_mod, req.path) as doc:
+        with _open_pdf_in_worker(pymupdf_mod, req.path) as (doc, _auth, _was_enc):
             sizes = []
             for page in doc:
                 _validate_page_rect(page.rect)
@@ -666,7 +829,11 @@ def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
             return PdfInfo(req.path, doc.page_count, tuple(sizes))
 
     if isinstance(req, InspectPdfDetailedRequest):
-        with _open_pdf_in_worker(pymupdf_mod, req.path) as doc:
+        with _open_pdf_in_worker(pymupdf_mod, req.path, password=req.password) as (
+            doc,
+            auth_level,
+            was_enc,
+        ):
             pages: list[PdfPageGeometryInfo] = []
             for idx, page in enumerate(doc):
                 _validate_page_rect(page.rect)
@@ -681,7 +848,9 @@ def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
                         rotation=int(page.rotation) % 360,
                     )
                 )
-            caps = _inspect_capabilities(pymupdf_mod, doc)
+            caps = _inspect_capabilities(
+                pymupdf_mod, doc, auth_level=auth_level, was_encrypted=was_enc
+            )
             form_fields = _inspect_form_fields(pymupdf_mod, doc, caps)
             return PdfDetailedInfo(
                 req.path, doc.page_count, tuple(pages), caps, form_fields=form_fields
@@ -690,7 +859,11 @@ def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
     if isinstance(req, ThumbnailBatchRequest):
         if req.start_page < 0 or req.count <= 0:
             raise ValueError("Некорректный диапазон страниц для миниатюр PDF.")
-        with _open_pdf_in_worker(pymupdf_mod, req.path) as doc:
+        with _open_pdf_in_worker(pymupdf_mod, req.path, password=req.password) as (
+            doc,
+            _auth,
+            _was_enc,
+        ):
             total = doc.page_count
             end_page = min(req.start_page + req.count, total)
             items: list[tuple[int, RenderedImage]] = []
@@ -712,7 +885,7 @@ def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
             return ThumbnailBatchResult(req.path, total, tuple(items))
 
     if isinstance(req, RenderPageRequest):
-        with _open_pdf_in_worker(pymupdf_mod, req.path) as doc:
+        with _open_pdf_in_worker(pymupdf_mod, req.path) as (doc, _auth, _was_enc):
             if not (0 <= req.page < doc.page_count):
                 raise ValueError("Указанная страница PDF отсутствует.")
             page = doc[req.page]
@@ -729,7 +902,11 @@ def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
     if isinstance(req, RenderEditorPageRequest):
         if not isfinite(req.scale) or req.scale <= 0:
             raise ValueError("Масштаб рендеринга страницы должен быть положительным.")
-        with _open_pdf_in_worker(pymupdf_mod, req.path) as doc:
+        with _open_pdf_in_worker(pymupdf_mod, req.path, password=req.password) as (
+            doc,
+            _auth,
+            _was_enc,
+        ):
             if not (0 <= req.page < doc.page_count):
                 raise ValueError("Указанная страница PDF отсутствует.")
             page = doc[req.page]
@@ -757,6 +934,11 @@ def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
     if isinstance(req, ExportEditedPdfRequest):
         from .fonts import get_font_bytes, validate_text_glyphs
 
+        if not req.page_plan and req.sources:
+            raise ValueError("План экспорта страниц не может быть пустым.")
+        if req.page_plan and not req.sources:
+            raise ValueError("Не указаны исходные PDF для плана экспорта.")
+
         inserted_fonts: dict[tuple[int, str], str] = {}
         expected_tokens_by_page: dict[int, list[str]] = {}
         expected_form_tokens_by_page: dict[int, list[str]] = {}
@@ -767,36 +949,162 @@ def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
 
         instructions: tuple[PdfOverlayInstruction, ...] = req.overlays + req.text_overlays
 
-        with _open_pdf_in_worker(pymupdf_mod, req.source_path) as doc:
-            caps = _inspect_capabilities(pymupdf_mod, doc)
-            if caps.blocking_reason is not None:
-                raise ValueError(caps.blocking_reason)
+        with contextlib.ExitStack() as stack:
+            opened_sources: dict[
+                str, tuple[Any, int, bool, PdfDocumentCapabilities, ExportSourceSpec]
+            ] = {}
+            active_source_ids: list[str] = []
+
+            if req.page_plan:
+                sources_by_id: dict[str, ExportSourceSpec] = {}
+                for spec in req.sources:
+                    if spec.source_id in sources_by_id:
+                        raise ValueError(
+                            f"Повторяющийся идентификатор исходного PDF: {spec.source_id}."
+                        )
+                    sources_by_id[spec.source_id] = spec
+
+                for item in req.page_plan:
+                    if item.source_id not in sources_by_id:
+                        raise ValueError(
+                            f"План экспорта ссылается на неизвестный исходный PDF: {item.source_id}."
+                        )
+                    if item.source_id not in active_source_ids:
+                        active_source_ids.append(item.source_id)
+
+                for src_id in active_source_ids:
+                    spec = sources_by_id[src_id]
+                    src_doc, auth_level, was_enc = stack.enter_context(
+                        _open_pdf_in_worker(pymupdf_mod, spec.path, password=spec.password)
+                    )
+                    src_caps = _inspect_capabilities(
+                        pymupdf_mod,
+                        src_doc,
+                        auth_level=auth_level,
+                        was_encrypted=was_enc,
+                    )
+                    if src_caps.blocking_reason is not None:
+                        raise ValueError(src_caps.blocking_reason)
+                    opened_sources[src_id] = (src_doc, auth_level, was_enc, src_caps, spec)
+
+                for item in req.page_plan:
+                    src_doc = opened_sources[item.source_id][0]
+                    if not (0 <= item.original_page_index < src_doc.page_count):
+                        raise ValueError("Указанная страница PDF отсутствует.")
+
+                active_encrypted = [sid for sid in active_source_ids if opened_sources[sid][2]]
+                any_encrypted = bool(active_encrypted)
+                single_encrypted = len(active_source_ids) == 1 and len(active_encrypted) == 1
+                single_password = (
+                    opened_sources[active_source_ids[0]][4].password if single_encrypted else None
+                )
+
+                caps_by_out_page: dict[int, PdfDocumentCapabilities] = {
+                    out_idx: opened_sources[item.source_id][3]
+                    for out_idx, item in enumerate(req.page_plan)
+                }
+
+                if len(active_source_ids) == 1:
+                    used_insert_pdf = False
+                    out_doc = opened_sources[active_source_ids[0]][0]
+                    desired_indices = [item.original_page_index for item in req.page_plan]
+                    if desired_indices != list(range(out_doc.page_count)):
+                        out_doc.select(desired_indices)
+                else:
+                    used_insert_pdf = True
+                    out_doc = pymupdf_mod.open()
+                    stack.callback(out_doc.close)
+                    base_offsets: dict[str, int] = {}
+                    for src_id in active_source_ids:
+                        src_doc = opened_sources[src_id][0]
+                        base_offsets[src_id] = out_doc.page_count
+                        out_doc.insert_pdf(
+                            src_doc,
+                            from_page=0,
+                            to_page=src_doc.page_count - 1,
+                            widgets=True,
+                            annots=True,
+                            links=True,
+                        )
+                    select_indices = [
+                        base_offsets[item.source_id] + item.original_page_index
+                        for item in req.page_plan
+                    ]
+                    if select_indices != list(range(out_doc.page_count)):
+                        out_doc.select(select_indices)
+
+                for out_idx, item in enumerate(req.page_plan):
+                    extra = int(item.extra_turns) % 4
+                    if extra:
+                        page = out_doc[out_idx]
+                        page.set_rotation((int(page.rotation) + extra * 90) % 360)
+            else:
+                used_insert_pdf = False
+                out_doc, auth_level, was_enc = stack.enter_context(
+                    _open_pdf_in_worker(
+                        pymupdf_mod,
+                        req.source_path,
+                        password=req.source_password,
+                    )
+                )
+                primary_caps = _inspect_capabilities(
+                    pymupdf_mod,
+                    out_doc,
+                    auth_level=auth_level,
+                    was_encrypted=was_enc,
+                )
+                if primary_caps.blocking_reason is not None:
+                    raise ValueError(primary_caps.blocking_reason)
+                any_encrypted = was_enc
+                single_encrypted = was_enc
+                single_password = req.source_password
+                caps_by_out_page = {idx: primary_caps for idx in range(out_doc.page_count)}
+
+            enc_kwargs, reopen_pw, expect_encrypted = _resolve_export_encryption_kwargs(
+                pymupdf_mod,
+                req.encryption,
+                any_encrypted=any_encrypted,
+                single_encrypted=single_encrypted,
+                single_password=single_password,
+            )
 
             for page_idx, turns in req.page_rotations:
-                if not (0 <= page_idx < doc.page_count):
+                if not (0 <= page_idx < out_doc.page_count):
                     raise ValueError("Указанная страница PDF отсутствует.")
                 extra = int(turns) % 4
                 if extra:
-                    page = doc[page_idx]
+                    page = out_doc[page_idx]
                     page.set_rotation((int(page.rotation) + extra * 90) % 360)
 
             if req.form_updates:
-                if caps.has_xfa:
-                    raise ValueError(
-                        "Поля XFA-форм открыты только для чтения и не поддерживают изменение."
-                    )
-                co_xrefs = _acroform_co_xrefs(doc)
+                co_xrefs = _acroform_co_xrefs(out_doc)
                 updates_by_page: dict[int, list[FormFieldUpdateInstruction]] = {}
                 for upd in req.form_updates:
-                    if not (0 <= upd.page_index < doc.page_count):
+                    if not (0 <= upd.page_index < out_doc.page_count):
                         raise ValueError("Указанная страница PDF отсутствует.")
                     updates_by_page.setdefault(upd.page_index, []).append(upd)
                 for page_idx, page_updates in updates_by_page.items():
-                    page = doc[page_idx]
+                    page_caps = caps_by_out_page[page_idx]
+                    if page_caps.has_xfa:
+                        raise ValueError(
+                            "Поля XFA-форм открыты только для чтения и не поддерживают изменение."
+                        )
+                    page = out_doc[page_idx]
                     page_widgets = list(page.widgets() or ())
                     by_xref = {int(wg.xref): (idx, wg) for idx, wg in enumerate(page_widgets)}
                     for upd in page_updates:
-                        found = by_xref.get(int(upd.widget_xref))
+                        found: tuple[int, Any] | None = None
+                        if used_insert_pdf and upd.widget_index >= 0:
+                            if 0 <= upd.widget_index < len(page_widgets):
+                                found = (upd.widget_index, page_widgets[upd.widget_index])
+                        else:
+                            found = by_xref.get(int(upd.widget_xref))
+                            if (
+                                found is None
+                                and upd.widget_index >= 0
+                                and 0 <= upd.widget_index < len(page_widgets)
+                            ):
+                                found = (upd.widget_index, page_widgets[upd.widget_index])
                         if found is None:
                             raise ValueError(
                                 f"Поле формы «{upd.field_name}» (xref {upd.widget_xref}) "
@@ -808,7 +1116,7 @@ def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
                             raise ValueError(
                                 f"Тип поля формы «{upd.field_name}» не совпадает с ожидаемым."
                             )
-                        parent_xref = _widget_parent_xref(doc, int(wg.xref))
+                        parent_xref = _widget_parent_xref(out_doc, int(wg.xref))
                         flags = int(getattr(wg, "field_flags", 0) or 0)
                         is_ro = bool(flags & pymupdf_mod.PDF_FIELD_IS_READ_ONLY)
                         is_calc = bool(getattr(wg, "script_calc", None)) or (
@@ -827,7 +1135,7 @@ def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
                         raw_on = wg.on_state() if wg_kind in ("checkbox", "radio") else None
                         on_state = str(raw_on) if raw_on else None
                         editable, ro_reason = _widget_edit_policy(
-                            caps=caps,
+                            caps=page_caps,
                             field_kind=wg_kind,
                             is_read_only=is_ro,
                             is_calculated=is_calc,
@@ -865,7 +1173,7 @@ def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
 
             instructions_by_page: dict[int, list[PdfOverlayInstruction]] = {}
             for inst in instructions:
-                if not (0 <= inst.page_index < doc.page_count):
+                if not (0 <= inst.page_index < out_doc.page_count):
                     raise ValueError("Указанная страница PDF отсутствует.")
                 instructions_by_page.setdefault(inst.page_index, []).append(inst)
 
@@ -879,7 +1187,7 @@ def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
                 return font_key
 
             for page_idx, page_instructions in instructions_by_page.items():
-                page = doc[page_idx]
+                page = out_doc[page_idx]
                 saved_rot = int(page.rotation) % 360
                 if saved_rot:
                     page.set_rotation(0)
@@ -1106,12 +1414,20 @@ def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
                         page.set_rotation(saved_rot)
 
             if req.subset_fonts and has_font_overlays:
-                doc.subset_fonts()
+                out_doc.subset_fonts()
 
-            expected_pages = doc.page_count
-            doc.save(req.output_path, garbage=3, deflate=True)
+            expected_pages = out_doc.page_count
+            out_doc.save(req.output_path, garbage=3, deflate=True, **enc_kwargs)
 
-        with _open_pdf_in_worker(pymupdf_mod, req.output_path) as reopened:
+        with _open_pdf_in_worker(pymupdf_mod, req.output_path, password=reopen_pw) as (
+            reopened,
+            _reopen_auth,
+            reopen_was_enc,
+        ):
+            if reopen_was_enc != expect_encrypted:
+                raise ValueError(
+                    "Проверка экспорта выявила несоответствие параметров шифрования сохраняемого PDF."
+                )
             if reopened.page_count != expected_pages:
                 raise ValueError("Сохраняемый PDF не прошёл проверку количества страниц.")
             sizes = []
@@ -1168,7 +1484,7 @@ def _handle_worker_request(pymupdf_mod: Any, req: Any) -> Any:
             return PdfInfo(req.output_path, reopened.page_count, tuple(sizes))
 
     if isinstance(req, ValidatePdfRequest):
-        with _open_pdf_in_worker(pymupdf_mod, req.path) as doc:
+        with _open_pdf_in_worker(pymupdf_mod, req.path) as (doc, _auth, _was_enc):
             if req.expected_pages is not None and doc.page_count != req.expected_pages:
                 raise ValueError("Сохраняемый PDF не прошёл проверку количества страниц.")
             sizes = []
@@ -1497,6 +1813,8 @@ class PdfWorkerClient:
         return PdfRequestHandle(self, item)
 
     def _try_cache_hit(self, req: Any) -> Any | None:
+        if getattr(req, "password", None) is not None:
+            return None
         if isinstance(req, RenderPageRequest):
             file_key = self._file_key(req.path)
             if file_key is None:
@@ -1535,6 +1853,8 @@ class PdfWorkerClient:
         return None
 
     def _store_cache(self, req: Any, payload: Any) -> None:
+        if getattr(req, "password", None) is not None:
+            return
         path = getattr(req, "path", None)
         if not path:
             return
@@ -1597,6 +1917,10 @@ class PdfWorkerClient:
             msg = resp.error or "Не удалось выполнить операцию с PDF."
             if resp.error_type == "RuntimeError":
                 raise RuntimeError(msg)
+            if resp.error_type == "PdfPasswordRequiredError":
+                raise PdfPasswordRequiredError(msg)
+            if resp.error_type == "PdfInvalidPasswordError":
+                raise PdfInvalidPasswordError(msg)
             raise ValueError(msg)
         return resp.payload
 
@@ -1648,10 +1972,14 @@ class PdfWorkerClient:
         count: int = DEFAULT_THUMBNAIL_BATCH_SIZE,
         max_width: int = 180,
         max_height: int = 140,
+        *,
+        password: str | None = None,
     ) -> ThumbnailBatchResult:
         resolved = str(Path(path).resolve())
         return self.submit(
-            ThumbnailBatchRequest(resolved, start_page, count, max_width, max_height)
+            ThumbnailBatchRequest(
+                resolved, start_page, count, max_width, max_height, password=password
+            )
         ).result()
 
     def render_page(self, path: str | Path, page: int, dpi: float = PDF_DPI) -> RenderedImage:
@@ -1666,11 +1994,18 @@ class PdfWorkerClient:
         ).result()
 
     def inspect_pdf_detailed(
-        self, path: str | Path, *, session_id: int = 0, revision: int = 0
+        self,
+        path: str | Path,
+        *,
+        password: str | None = None,
+        session_id: int = 0,
+        revision: int = 0,
     ) -> PdfDetailedInfo:
         resolved = str(Path(path).resolve())
         return self.submit(
-            InspectPdfDetailedRequest(resolved, session_id=session_id, revision=revision)
+            InspectPdfDetailedRequest(
+                resolved, password=password, session_id=session_id, revision=revision
+            )
         ).result()
 
     def render_editor_page(
@@ -1680,6 +2015,7 @@ class PdfWorkerClient:
         *,
         scale: float = 1.5,
         extra_turns: int = 0,
+        password: str | None = None,
         session_id: int = 0,
         revision: int = 0,
         coalesce_key: Any = None,
@@ -1691,6 +2027,7 @@ class PdfWorkerClient:
                 page,
                 scale=scale,
                 extra_turns=extra_turns,
+                password=password,
                 session_id=session_id,
                 revision=revision,
             ),

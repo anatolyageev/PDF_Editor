@@ -394,6 +394,39 @@ reported against commit `051d9b5` before proceeding to `T-02`:
   overflow/glyph/bounds rejection, lazy cache eviction, stale render freshness,
   coalesced async cancellation, source-changed errors, signature detection, and
   structure preservation.
+### T-14 (2026-11-30)
+
+- Extended `src/cardprint/pdf_worker.py` with `PdfPasswordRequiredError` and
+  `PdfInvalidPasswordError`, password-aware Mode 2 inspection/thumbnail/render
+  requests (bypassing IPC caches whenever credentials are present), PDF
+  permission enforcement (`auth_level`, owner-password bypass, read-only widget
+  gating), TOC/attachment capability inspection, `ExportSourceSpec` /
+  `ExportPagePlanItem` / `ExportEncryptionSpec` multi-source assembly (single-doc
+  direct or `select()`, multi-source batch `insert_pdf()` + `select()` preserving
+  intra-source `/Parent` widget linkage and independent duplicate field names),
+  and explicit `retain` / `decrypt` / `new_password` export policies verified on
+  reopen. Mode 1 (`src/cardprint/imaging.py`) password behavior remains
+  intentionally unchanged (Mode-2-only unlock).
+- Extended `src/cardprint/pdf_editor.py` with per-source in-memory credentials
+  (excluded from `repr()` and Undo history), `PdfEncryptionStatus`,
+  `unlock_source_owner` / `apply_inspected_source_unlock`, non-destructive page
+  operations (`move_page`, `reorder_pages`, `delete_page` preventing removal of
+  the last page, `inspect_pdf_source`, `append_inspected_source`, `merge_pdf`,
+  `replace_pages`), `active_sources`, `structural_loss_warnings`, and multi-source
+  `export_edited_pdf` retaining `OriginalGuard` protection even after all pages
+  of a source are deleted.
+- Extended `src/cardprint/ui/pdf_view.py`, `src/cardprint/ui/icons.py`,
+  `src/cardprint/ui/tasks.py`, and `src/cardprint/ui/window.py` with
+  `PdfPasswordDialog` and `PdfEncryptionPolicyDialog` (clearing password input
+  buffers on close), drag-and-drop and **«Выше» / «Ниже»** page reorder,
+  90° rotation, **«Удалить стр.»**, **«Добавить PDF»**, cached thumbnails keyed
+  by `(source_id, original_page_index)`, view-only gating with
+  **«Ввести пароль владельца…»**, structural-loss warning confirmations, and
+  explicit encryption policy selection in `save_document`.
+- Milestone 3 (`T-09`–`T-14`) is now complete. Next ready tasks in
+  [TASKS.md](TASKS.md): `T-16` (`.cardprint` project save/load, which unlocks
+  `T-15`), `T-17`, and `T-22`; not started.
+
 ### T-13 (2026-11-30)
 
 - Extended `src/cardprint/pdf_worker.py` (`PdfFormFieldInfo`,
@@ -408,13 +441,25 @@ reported against commit `051d9b5` before proceeding to `T-02`:
   a `form_group` inspector with 300 ms coalesced Undo/Redo and native typing
   shortcut isolation, plus explicit Russian read-only notices for choice,
   radio, calculated, JavaScript, digital-signature, and XFA fields.
-- Next ready task in [TASKS.md](TASKS.md): `T-14`; not started.
 
 ## Recorded implementation verification
 
-The following results were obtained **after completing `T-13` on 2026-11-30**
+The following results were obtained **after completing `T-14` on 2026-11-30**
 (Linux, Python **3.14.2**, `spawn` child process, Qt `offscreen`, PyMuPDF `1.28.2`;
 native Windows and macOS remain unverified):
+
+| Check | Result and scope |
+| --- | --- |
+| `uv run ruff check src tests scripts` | All checks passed (after final edit and formatting). |
+| `uv run ruff format --check src tests scripts` | 27 files already formatted (after final edit and formatting). |
+| `uv run python -u -m pytest -v --durations=10` | **138 passed**, **2 warnings** (`57.76s`), Qt `offscreen` (after final edit and formatting). |
+| `uv run pytest -q tests/test_imaging.py tests/test_pdf_editor.py tests/test_ui.py` | **79 passed**, **1 warning** (`43.84s`), Qt `offscreen` (after final edit and formatting). |
+
+The runs showed the pre-existing `PytestUnraisableExceptionWarning` on
+`BytesIO` finalization (`BufferError: Existing exports of data: object cannot be
+re-sized`); `scripts/gui_smoke.py` was not rerun for `T-14`.
+
+Previous `T-13` verification (`2026-11-30`):
 
 | Check | Result and scope |
 | --- | --- |
@@ -422,10 +467,6 @@ native Windows and macOS remain unverified):
 | `uv run ruff check src tests scripts` | All checks passed (after final edit and formatting). |
 | `uv run ruff format --check src tests scripts` | 27 files already formatted (after final edit and formatting). |
 | `uv run python -u -m pytest -v --durations=10` | **134 passed**, **1 warning** (`73.87s`), Qt `offscreen` (after final edit and formatting). |
-
-The full run showed the same pre-existing `PytestUnraisableExceptionWarning` on
-`BytesIO` finalization (`BufferError: Existing exports of data: object cannot be
-re-sized`); `scripts/gui_smoke.py` was not rerun for `T-13`.
 
 Previous `T-12` verification (`2026-11-30`):
 

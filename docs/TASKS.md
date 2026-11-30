@@ -58,7 +58,7 @@ This backlog breaks down the planned v0.2+ design improvements and PDF writing/e
 | `T-11` | M3 · PDF Editor Mode | Implement PDF Editor UI (`ui/pdf_view.py`) for viewing, writing text, and saving PDFs | `DONE` | `T-10`, `T-05`, `T-20` |
 | `T-12` | M3 · PDF Editor Mode | Add PDF whiteout boxes, quick stamps (`✓`, `✕`, date), and ink/PNG signatures | `DONE` | `T-11` |
 | `T-13` | M3 · PDF Editor Mode | Add interactive PDF form (`AcroForm`) field detection, editing, and export | `DONE` | `T-11` |
-| `T-14` | M3 · PDF Editor Mode | Add in-memory PDF password unlock and non-destructive page operations | `TODO` | `T-11`, `T-12`, `T-13` |
+| `T-14` | M3 · PDF Editor Mode | Add in-memory PDF password unlock and non-destructive page operations | `DONE` | `T-11`, `T-12`, `T-13` |
 | `T-16` | M4 · Productivity | Add `.cardprint` project save/load preserving parameters and annotations | `TODO` | `T-08`, `T-21` |
 | `T-15` | M4 · Productivity | Add verified/user size presets and multi-card / multi-page A4 layout support | `TODO` | `T-06`, `T-16` |
 | `T-17` | M4 · Productivity | Add direct printing with explicit scale and printable-area handling | `TODO` | `T-06`, `T-11` |
@@ -415,7 +415,7 @@ This backlog breaks down the planned v0.2+ design improvements and PDF writing/e
 
 ### `T-14`: Add in-memory PDF password unlock and non-destructive page operations
 
-- **Status:** `TODO`
+- **Status:** `DONE` (2026-11-30)
 - **Depends on:** `T-11`, `T-12`, `T-13`
 - **Goal:** Support opening password-protected PDFs via an in-memory password prompt and allow reordering, rotating, deleting, and merging PDF pages cleanly.
 - **Target files:**

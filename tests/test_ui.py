@@ -3370,3 +3370,281 @@ def test_pdf_editor_ui_acroform_detect_edit_cyrillic_toggle_checkbox_undo_redo_a
 
     window.close()
     qtbot.waitUntil(lambda: window._closed, timeout=10000)
+
+
+def test_pdf_editor_ui_password_unlock_retry_cancel_readonly_and_encryption_export_policy(
+    qtbot, tmp_path, synthetic_card, monkeypatch
+):
+    from cardprint.pdf_editor import PdfEncryptionStatus
+    from cardprint.pdf_worker import ExportEncryptionSpec
+    from cardprint.ui.pdf_view import PdfEncryptionPolicyDialog, PdfPasswordDialog
+
+    errors: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: errors.append(a[-1]))
+    monkeypatch.setattr(MainWindow, "_prompt_unsaved_changes", lambda *a, **kw: True)
+
+    restricted = tmp_path / "ui_restricted.pdf"
+    doc = pymupdf.open()
+    for idx in range(2):
+        pg = doc.new_page(width=460, height=620)
+        pg.insert_text((36, 48), f"RESTRICTED UI PAGE {idx + 1}", fontsize=13)
+    doc.save(
+        restricted,
+        encryption=pymupdf.PDF_ENCRYPT_AES_256,
+        user_pw="u_pw",
+        owner_pw="o_pw",
+        permissions=pymupdf.PDF_PERM_PRINT,
+    )
+    doc.close()
+
+    # Exercise PdfPasswordDialog clears input buffers after accept/reject.
+    pw_dlg = PdfPasswordDialog(filename="ui_restricted.pdf", reason="Нужен пароль")
+    pw_dlg.password_edit.setText("secret_probe")
+    pw_dlg.accept()
+    assert pw_dlg.password() == "secret_probe"
+    assert pw_dlg.password_edit.text() == ""
+
+    # Exercise PdfEncryptionPolicyDialog validation + buffer clear for multi and single modes.
+    multi_dlg = PdfEncryptionPolicyDialog(
+        status=PdfEncryptionStatus(
+            any_encrypted=True,
+            single_encrypted=False,
+            requires_explicit_choice=True,
+            encrypted_source_names=("a.pdf", "b.pdf"),
+            encryption_descriptions=("AES-256",),
+        )
+    )
+    assert not multi_dlg.retain_radio.isEnabled()
+    multi_dlg.new_password_radio.setChecked(True)
+    multi_dlg.new_pw_edit.setText("abc")
+    multi_dlg.confirm_pw_edit.setText("mismatch")
+    multi_dlg.accept()
+    assert multi_dlg.error_label.isVisibleTo(multi_dlg) or not multi_dlg.error_label.isHidden()
+    multi_dlg.confirm_pw_edit.setText("abc")
+    multi_dlg.accept()
+    policy = multi_dlg.selected_policy()
+    assert policy == ExportEncryptionSpec(mode="new_password", user_pw="abc", owner_pw="abc")
+    assert multi_dlg.new_pw_edit.text() == "" and multi_dlg.confirm_pw_edit.text() == ""
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    assert window.set_mode(MODE_PDF)
+    pdf_ws = window.pdf_workspace
+
+    prompts: list[tuple[str, bool]] = []
+    responses: list[str | None] = [None, "wrong_pw", "u_pw", "u_pw", "o_pw"]
+
+    def fake_prompt_pw(
+        filename: str, *, reason: str, error_text: str = "", owner_mode: bool = False
+    ):
+        prompts.append((error_text, owner_mode))
+        return responses.pop(0) if responses else None
+
+    monkeypatch.setattr(pdf_ws, "_prompt_password", fake_prompt_pw)
+
+    # 1. Cancel password dialog leaves workspace empty and clean.
+    assert pdf_ws.open_pdf(restricted, force=True)
+    qtbot.waitUntil(lambda: len(prompts) == 1 and not window.tasks, timeout=15000)
+    assert pdf_ws.session is None and not pdf_ws.is_dirty()
+
+    # 2. Wrong password -> retry -> user password opens read-only view with owner unlock CTA.
+    assert pdf_ws.open_pdf(restricted, force=True)
+    qtbot.waitUntil(
+        lambda: (
+            pdf_ws.session is not None
+            and pdf_ws.canvas._pixmap_item is not None
+            and not window.tasks
+        ),
+        timeout=20000,
+    )
+    assert len(prompts) == 3 and "Неверный пароль" in prompts[2][0]
+    assert pdf_ws._is_session_read_only()
+    assert not pdf_ws.unlock_owner_button.isHidden()
+    assert not pdf_ws.can_save()
+    assert not pdf_ws.rotate_page_button.isEnabled()
+    assert not pdf_ws.text_tool_button.isEnabled()
+
+    # 3. Supply user pw -> rejected for owner unlock -> retry with owner pw unlocks editing.
+    assert pdf_ws.prompt_owner_unlock()
+    qtbot.waitUntil(
+        lambda: not pdf_ws._is_session_read_only() and not window.tasks,
+        timeout=15000,
+    )
+    assert len(prompts) == 5 and "владельца" in prompts[4][0]
+    assert pdf_ws.unlock_owner_button.isHidden()
+    assert pdf_ws.can_save()
+    assert pdf_ws.rotate_page_button.isEnabled()
+
+    # 4. Rotate page -> dirty; cancelling encryption policy dialog preserves dirty state.
+    pdf_ws.rotate_current_page()
+    assert pdf_ws.is_dirty()
+
+    out_pdf = tmp_path / "ui_enc_out.pdf"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(out_pdf), ""))
+    policy_choices: list[ExportEncryptionSpec | None] = [
+        None,
+        ExportEncryptionSpec(mode="new_password", user_pw="exp777", owner_pw="exp777"),
+    ]
+    monkeypatch.setattr(
+        pdf_ws,
+        "_prompt_encryption_policy",
+        lambda _status: policy_choices.pop(0),
+    )
+
+    assert pdf_ws.save_document()
+    qtbot.waitUntil(lambda: len(policy_choices) == 1 and not window.tasks, timeout=15000)
+    assert pdf_ws.is_dirty() and not out_pdf.exists()
+
+    # 5. Confirm new_password policy -> exports encrypted rotated PDF & clears dirty flag.
+    assert pdf_ws.save_document()
+    qtbot.waitUntil(lambda: out_pdf.exists() and not window.tasks, timeout=20000)
+    assert not errors
+    assert not pdf_ws.is_dirty()
+
+    with pymupdf.open(out_pdf) as check:
+        assert check.is_encrypted and check.needs_pass
+        assert check.authenticate("u_pw") == 0
+        assert check.authenticate("exp777") in (2, 4, 6)
+        assert check[0].rotation == 90
+
+    window.close()
+    qtbot.waitUntil(lambda: window._closed, timeout=10000)
+
+
+def test_pdf_editor_ui_page_reorder_delete_merge_undo_redo_and_deleted_source_protection(
+    qtbot, tmp_path, synthetic_card, monkeypatch
+):
+    from cardprint.export import OriginalOverwriteError
+    from cardprint.pdf_worker import ExportEncryptionSpec
+
+    errors: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: errors.append(a[-1]))
+    monkeypatch.setattr(MainWindow, "_prompt_unsaved_changes", lambda *a, **kw: True)
+
+    src_a = tmp_path / "ui_a.pdf"
+    da = pymupdf.open()
+    for idx in range(3):
+        pg = da.new_page(width=460, height=620)
+        pg.insert_text((36, 48), f"UI_A_{idx + 1}", fontsize=13)
+    da.embfile_add("doc.txt", b"payload")
+    da.save(src_a)
+    da.close()
+
+    src_b = tmp_path / "ui_b.pdf"
+    db = pymupdf.open()
+    for idx in range(2):
+        pg = db.new_page(width=460, height=620)
+        pg.insert_text((36, 48), f"UI_B_{idx + 1}", fontsize=13)
+    db.save(
+        src_b,
+        encryption=pymupdf.PDF_ENCRYPT_AES_128,
+        user_pw="pw_b",
+        owner_pw="pw_b_own",
+        permissions=pymupdf.PDF_PERM_PRINT | pymupdf.PDF_PERM_MODIFY | pymupdf.PDF_PERM_ANNOTATE,
+    )
+    db.close()
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    assert window.set_mode(MODE_PDF)
+    pdf_ws = window.pdf_workspace
+
+    confirm_answers: list[bool] = [False, True, True, True]
+    confirmed_prompts: list[tuple[str, ...]] = []
+
+    def fake_confirm(warnings: tuple[str, ...]) -> bool:
+        confirmed_prompts.append(warnings)
+        return confirm_answers.pop(0) if confirm_answers else True
+
+    monkeypatch.setattr(pdf_ws, "_confirm_structural_warnings", fake_confirm)
+    monkeypatch.setattr(
+        pdf_ws,
+        "_prompt_password",
+        lambda *_a, **_kw: "pw_b",
+    )
+
+    assert pdf_ws.open_pdf(src_a, force=True)
+    qtbot.waitUntil(
+        lambda: (
+            pdf_ws.session is not None
+            and pdf_ws.canvas._pixmap_item is not None
+            and not window.tasks
+        ),
+        timeout=20000,
+    )
+
+    # 1. Declining structural loss warning aborts reorder cleanly.
+    pdf_ws.pages_list.setCurrentRow(1)
+    assert not pdf_ws.move_current_page(-1)
+    assert confirmed_prompts and any("вложения" in w for w in confirmed_prompts[0])
+    assert [pg.original_page_index for pg in pdf_ws.session.pages] == [0, 1, 2]
+
+    # 2. Confirming structural warning moves page up, and UI buttons sync.
+    assert pdf_ws.move_current_page(-1)
+    assert [pg.original_page_index for pg in pdf_ws.session.pages] == [1, 0, 2]
+    assert not pdf_ws.page_up_button.isEnabled()
+    assert pdf_ws.page_down_button.isEnabled()
+
+    # 3. Merge encrypted Source B -> 5 pages across 2 sources.
+    assert pdf_ws.merge_pdf(src_b)
+    qtbot.waitUntil(
+        lambda: pdf_ws.session.page_count == 5 and not window.tasks,
+        timeout=20000,
+    )
+    assert pdf_ws.pages_list.count() == 5
+
+    # 4. Simulate drag-drop reorder via rowsMoved signal cleanly.
+    assert pdf_ws.pages_list.dragEnabled()
+    item_last = pdf_ws.pages_list.takeItem(4)
+    pdf_ws.pages_list.insertItem(0, item_last)
+    pdf_ws._on_page_rows_moved()
+    assert pdf_ws.session.pages[0].original_page_index == 1  # UI_B_2 moved first
+
+    # 5. Delete pages from Source B -> Source B stays protected in OriginalGuard;
+    # delete button disables when only 1 page remains.
+    src_b_ids = {
+        pg.page_id
+        for pg in pdf_ws.session.pages
+        if pdf_ws.session.get_source(pg.source_id).path == src_b.resolve()
+    }
+    for pid in list(src_b_ids):
+        row = next(
+            i
+            for i in range(pdf_ws.pages_list.count())
+            if pdf_ws.pages_list.item(i).data(266) == pid  # Qt.UserRole + 10 == 266
+        )
+        pdf_ws.pages_list.setCurrentRow(row)
+        assert pdf_ws.delete_current_page()
+    assert pdf_ws.session.page_count == 3
+    with pytest.raises(OriginalOverwriteError):
+        window.original_guard.assert_not_protected(src_b)
+
+    # Delete down to 1 page and verify Undo/Redo restores deleted + merged state.
+    assert pdf_ws.delete_current_page()
+    assert pdf_ws.delete_current_page()
+    assert pdf_ws.session.page_count == 1
+    assert not pdf_ws.delete_page_button.isEnabled()
+
+    window.undo_button.click()
+    window.undo_button.click()
+    assert pdf_ws.session.page_count == 3
+    window.redo_button.click()
+    assert pdf_ws.session.page_count == 2
+
+    # 6. Export decrypted result after structural edits.
+    out_pdf = tmp_path / "ui_struct_out.pdf"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(out_pdf), ""))
+    monkeypatch.setattr(
+        pdf_ws,
+        "_prompt_encryption_policy",
+        lambda _status: ExportEncryptionSpec(mode="decrypt"),
+    )
+    assert pdf_ws.save_document()
+    qtbot.waitUntil(lambda: out_pdf.exists() and not window.tasks, timeout=20000)
+    assert not errors
+
+    with pymupdf.open(out_pdf) as check:
+        assert check.page_count == 2
+
+    window.close()
+    qtbot.waitUntil(lambda: window._closed, timeout=10000)
