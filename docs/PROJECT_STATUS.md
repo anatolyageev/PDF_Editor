@@ -42,6 +42,46 @@ kept invalid-selection errors visible during layout changes; made PDF page numbe
 visible beneath thumbnails; rejected corner ordering that would mirror the document;
 and added export support for filesystems without hard links.
 
+### `T-22` (2026-12-01) — Contour detection improvement and artificial benchmark
+
+- Replaced single-threshold Canny contour proposal in [imaging.py](../src/cardprint/imaging.py)
+  `detect_quad` with a multi-strategy detector running strictly on a downscaled
+  (`<= 640 px`) temporary copy without mutating read-only `original` arrays or
+  retouching card pixels: bilateral gray Canny (standard & low threshold), CLAHE
+  `L`-channel Canny, chromatic Lab `a`/`b` Canny, border-median Lab Otsu distance
+  segmentation, adaptive Gaussian thresholding (both polarities), and Lab
+  morphological gradient contours.
+- Added geometric proportion validation (`0.13 <= area_ratio <= 0.96`, convex
+  corner angles in `[48°, 132°]`, frame-hugging rejection), multi-band normal
+  Lab step/sharpness/crispness boundary verification, outer-card vs internal-box
+  / desk-mat nesting resolution, and clean `None` abstention on negative or
+  uncertain inputs (with no uncalibrated confidence percentage exposed in the UI).
+- Added [benchmark_detection.py](../scripts/benchmark_detection.py) with **30**
+  deterministic artificial fixtures across `clean` (4), `low_contrast` (5),
+  `shadowed` (5), `textured` (5), `distractor` (5), and `negative` (6)
+  categories comparing exact pre-`T-22` `baseline_detect_quad` against
+  `cardprint.imaging.detect_quad`.
+- Added `self._autodetect_generation` and `_bump_autodetect_generation` in
+  [window.py](../src/cardprint/ui/window.py) so in-flight off-GUI-thread
+  `autodetect()` tasks honor request generations and reject superseded results
+  whenever a newer detection runs or manual four-point / handle editing starts.
+- Added artificial imaging regressions in [test_imaging.py](../tests/test_imaging.py)
+  and UI generation/draft/abstention tests in [test_ui.py](../tests/test_ui.py),
+  and updated [ARCHITECTURE.md](ARCHITECTURE.md) and [README.md](../README.md).
+- All **22** roadmap tasks (`T-01`–`T-22`) in [TASKS.md](TASKS.md) are now `DONE`.
+
+Benchmark results (`uv run python scripts/benchmark_detection.py`, 30 artificial fixtures):
+
+| Category (N) | Baseline Acc/Det | Baseline Mean / Max Err | Candidate Acc/Det | Candidate Mean / Max Err | Candidate Mean ms |
+| --- | --- | --- | --- | --- | --- |
+| `clean` (4) | `4/4` | `11.11 px` / `13.15 px` | `3/4` | `11.37 px` / `16.26 px` | `31.6 ms` |
+| `low_contrast` (5) | `0/4` (`20.0%` abstain) | `321.03 px` / `431.92 px` | `4/5` | `9.67 px` / `16.46 px` | `18.9 ms` |
+| `shadowed` (5) | `4/5` | `87.45 px` / `401.87 px` | `4/5` | `10.09 px` / `15.02 px` | `27.0 ms` |
+| `textured` (5) | `4/5` | `11.06 px` / `16.40 px` | `5/5` | `7.56 px` / `10.43 px` | `30.3 ms` |
+| `distractor` (5) | `4/5` | `48.98 px` / `213.66 px` | `5/5` | `9.79 px` / `12.13 px` | `25.0 ms` |
+| `negative` (6) | `6/6` (`0.00%` FP) | `—` | `6/6` (`0.00%` FP) | `—` | `17.1 ms` |
+| **OVERALL (30)** | **16/24** (`4.2%` abstain) | **`89.83 px` / `431.92 px`** | **21/24** (`0.0%` abstain) | **`9.62 px` / `16.46 px`** | **`24.5 ms`** |
+
 ### `T-17` (2026-12-01) — Direct 100%-scale printing
 
 - Added `src/cardprint/ui/printing.py` (`PrintSnapshot`, `PrintPage`, `PreparedPrint`,
@@ -70,8 +110,6 @@ and added export support for filesystems without hard links.
 - Added 15 unit/device tests in `tests/test_printing.py` and 5 UI integration
   tests in `tests/test_ui.py`, and updated [README.md](../README.md) and
   [ARCHITECTURE.md](ARCHITECTURE.md).
-- Next ready task in [TASKS.md](TASKS.md): `T-22` (contour detection improvements);
-  not started.
 
 ### PDF Editor review fixes (2026-12-01)
 
@@ -581,7 +619,23 @@ reported against commit `051d9b5` before proceeding to `T-02`:
 
 ## Recorded implementation verification
 
-`T-17` verification on **2026-12-01** (Linux, Python **3.14.2**, Qt `offscreen`,
+`T-22` verification on **2026-12-01** (Linux, Python **3.14.2**, Qt `offscreen`,
+OpenCV `4.14.0`):
+
+| Check actually run | Result and scope |
+| --- | --- |
+| `uv run ruff format --check src tests scripts` | **32 files** already formatted (after final code/test edit). |
+| `uv run ruff check src tests scripts` | All checks passed (after final code/test edit). |
+| `uv run python scripts/benchmark_detection.py` | Baseline **16/24** (`89.83 px` mean / `431.92 px` max, `4.2%` pos abstain, `0.00%` neg FP, `1.2 ms`) → Candidate **21/24** (`9.62 px` mean / `16.46 px` max, `0.0%` pos abstain, `0.00%` neg FP, `24.5 ms`). |
+| `uv run pytest -q tests/test_imaging.py tests/test_ui.py` | **89 passed, 1 warning** (`72.42s`), Qt `offscreen` (after final code/test edit). |
+| `uv run pytest -q` | **232 passed, 1 warning** plus shutdown finalization warning (`105.77s`), Qt `offscreen` (after final code/test edit). |
+
+The warning emissions concern the previously recorded `BytesIO` finalization
+`BufferError: Existing exports of data: object cannot be re-sized`; no suppression
+was added. Real camera photographs, native Windows/macOS runs, and
+`scripts/gui_smoke.py` were not executed for `T-22`.
+
+Previous `T-17` verification on **2026-12-01** (Linux, Python **3.14.2**, Qt `offscreen`,
 PyMuPDF `1.28.2`, Qt PDF paint device):
 
 | Check actually run | Result and scope |

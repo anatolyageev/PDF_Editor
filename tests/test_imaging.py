@@ -137,3 +137,69 @@ def test_load_source_blocks_changed_source_until_explicit_reload(tmp_path, synth
     arr = load_source(reloaded, original_guard=guard)
     assert arr.shape[:2] == (120, 200)
     assert guard.is_protected(card_path)
+
+
+def _match_corner_max_error(predicted, expected) -> float:
+    p = np.asarray(predicted, dtype=float).reshape(4, 2)
+    e = np.asarray(expected, dtype=float).reshape(4, 2)
+    return min(
+        float(np.max(np.linalg.norm(np.roll(p, shift, axis=0) - e, axis=1))) for shift in range(4)
+    )
+
+
+def test_detect_quad_handles_low_contrast_shadow_texture_distractors_and_abstains():
+    rng = np.random.default_rng(77)
+
+    # 1. Isoluminant chromatic low-contrast card with strong internal box
+    expected_lc = ((175.0, 125.0), (755.0, 145.0), (735.0, 505.0), (155.0, 485.0))
+    img_lc = np.full((630, 920, 3), (176, 190, 206), dtype=np.uint8)
+    cv2.fillConvexPoly(img_lc, np.array(expected_lc, dtype=np.int32), (206, 184, 154))
+    cv2.rectangle(img_lc, (210, 190), (350, 390), (45, 70, 110), -1)
+    img_lc.flags.writeable = False
+    snapshot_lc = img_lc.tobytes()
+    pred_lc = detect_quad(img_lc)
+    assert pred_lc is not None
+    assert _match_corner_max_error(pred_lc, expected_lc) <= 15.0
+    assert img_lc.tobytes() == snapshot_lc and not img_lc.flags.writeable
+
+    # 2. Strong diagonal illumination gradient + cast drop shadow
+    expected_sh = ((165.0, 125.0), (745.0, 110.0), (770.0, 500.0), (145.0, 485.0))
+    img_sh = np.full((620, 920, 3), (186, 180, 170), dtype=np.uint8)
+    cv2.fillConvexPoly(img_sh, np.array(expected_sh, dtype=np.int32), (222, 218, 210))
+    cv2.rectangle(img_sh, (220, 195), (340, 385), (50, 80, 120), -1)
+    yy, xx = np.mgrid[0:620, 0:920].astype(np.float32)
+    gain = 0.82 + 0.55 * (xx / 919.0 - 0.5) + 0.35 * (yy / 619.0 - 0.5)
+    img_sh = np.clip(np.rint(img_sh.astype(np.float32) * gain[..., None]), 0, 255).astype(np.uint8)
+    img_sh.flags.writeable = False
+    pred_sh = detect_quad(img_sh)
+    assert pred_sh is not None
+    assert _match_corner_max_error(pred_sh, expected_sh) <= 15.0
+
+    # 3. Textured wood-grain desk + distractors (coaster + outer desk-mat frame)
+    expected_tx = ((190.0, 135.0), (740.0, 145.0), (725.0, 495.0), (175.0, 485.0))
+    yy, xx = np.mgrid[0:640, 0:920].astype(np.float32)
+    grain = 15.0 * np.sin(yy * 0.085 + 2.2 * np.sin(xx * 0.015)) + rng.normal(
+        0.0, 4.5, size=(640, 920)
+    )
+    img_tx = np.clip(
+        np.rint(np.full((640, 920, 3), (188, 170, 148), dtype=np.float32) + grain[..., None]),
+        0,
+        255,
+    ).astype(np.uint8)
+    cv2.rectangle(img_tx, (16, 16), (904, 624), (62, 68, 76), 6)
+    cv2.circle(img_tx, (95, 220), 60, (40, 44, 50), -1)
+    cv2.fillConvexPoly(img_tx, np.array(expected_tx, dtype=np.int32), (230, 226, 220))
+    cv2.rectangle(img_tx, (235, 200), (355, 385), (60, 90, 130), -1)
+    img_tx.flags.writeable = False
+    pred_tx = detect_quad(img_tx)
+    assert pred_tx is not None
+    assert _match_corner_max_error(pred_tx, expected_tx) <= 15.0
+
+    # 4. Uncertain / negative images must cleanly abstain (None)
+    assert detect_quad(np.full((500, 760, 3), 240, dtype=np.uint8)) is None
+    pure_noise = np.clip(rng.normal(140.0, 16.0, size=(500, 760, 3)), 0, 255).astype(np.uint8)
+    assert detect_quad(pure_noise) is None
+    non_card = np.full((500, 760, 3), 232, dtype=np.uint8)
+    cv2.circle(non_card, (220, 240), 100, (60, 90, 130), -1)
+    cv2.fillConvexPoly(non_card, np.array([[450, 120], [640, 240], [480, 390]]), (120, 80, 70))
+    assert detect_quad(non_card) is None

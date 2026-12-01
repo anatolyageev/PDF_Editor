@@ -663,6 +663,7 @@ class MainWindow(QMainWindow):
         self._source_registry: dict[str, Source] = {}
         self._side_selection_seq = 0
         self._needs_contour_review: set[str] = set()
+        self._autodetect_generation: dict[str, int] = {}
         self.annotations: list[TextAnnotation] = []
         self._annotation_id_seq = 0
         self.selected_annotation_id: str | None = None
@@ -2081,6 +2082,7 @@ class MainWindow(QMainWindow):
     def _load_source_for_side(self, side: str, source: Source):
         self.load_generation.setdefault(side, 0)
         self.inspector_request_id.setdefault(side, 0)
+        self._bump_autodetect_generation(side)
         if self.draft_side == side:
             self._clear_draft()
         self.load_generation[side] += 1
@@ -2200,6 +2202,7 @@ class MainWindow(QMainWindow):
         target_side = self.active_side if side is None else side
         if target_side not in self.load_generation:
             return
+        self._bump_autodetect_generation(target_side)
         if self.draft_side == target_side:
             self._clear_draft()
         self.load_generation[target_side] += 1
@@ -2265,6 +2268,7 @@ class MainWindow(QMainWindow):
             )
         self.draft_message = message
         self.draft_side = self.active_side
+        self._bump_autodetect_generation(self.active_side)
         self.layout_timer.stop()
         self.invalidate_sheet(message)
         self.tabs.setTabText(1, "Предпросмотр A4 · редактирование")
@@ -2381,12 +2385,18 @@ class MainWindow(QMainWindow):
         self.preview.setEnabled(keep_preview)
         self.tabs.setTabText(1, "Предпросмотр A4 · обновление")
 
+    def _bump_autodetect_generation(self, side: str) -> int:
+        gen = self._autodetect_generation.get(side, 0) + 1
+        self._autodetect_generation[side] = gen
+        return gen
+
     def selection_changed(self, points):
         self.draft_message = None
         self.draft_side = None
         card = self.cards.get(self.active_side)
         if card is None:
             return
+        self._bump_autodetect_generation(self.active_side)
         card.points = points
         card.cropped = None
         self._needs_contour_review.discard(self.active_side)
@@ -2396,12 +2406,14 @@ class MainWindow(QMainWindow):
     def pick_points(self):
         if self.active_side not in self.cards:
             return
+        self._bump_autodetect_generation(self.active_side)
         self.editor.begin_selection()
 
     def reset_selection(self):
         self._clear_draft()
         card = self.cards.get(self.active_side)
         if card:
+            self._bump_autodetect_generation(self.active_side)
             card.points = full_quad(*card.source_size)
             self.editor.set_points(card.points)
             card.cropped = None
@@ -2420,6 +2432,7 @@ class MainWindow(QMainWindow):
                 self.refresh_sheet()
             return
         revision, turns = card.revision, card.turns
+        gen = self._bump_autodetect_generation(side)
 
         def done(points):
             if (
@@ -2427,6 +2440,8 @@ class MainWindow(QMainWindow):
                 or self._closed
                 or self.cards.get(side) is not card
                 or card.revision != revision
+                or self._autodetect_generation.get(side, 0) != gen
+                or (self.is_drafting() and self.draft_side == side)
             ):
                 return
             if points is None:
@@ -2450,6 +2465,7 @@ class MainWindow(QMainWindow):
                 not (self._closing or self._closed)
                 and self.cards.get(side) is card
                 and card.revision == revision
+                and self._autodetect_generation.get(side, 0) == gen
             ):
                 self.show_error(message)
                 if had_draft:
@@ -2463,6 +2479,7 @@ class MainWindow(QMainWindow):
         card = self.cards.get(side)
         if not card:
             return
+        self._bump_autodetect_generation(side)
         card.points = rotate_quad(card.points, card.source_size[1])
         card.turns = (card.turns + 1) % 4
         card.cropped = None
@@ -2473,6 +2490,7 @@ class MainWindow(QMainWindow):
         self._clear_draft()
         card = self.cards.get(self.active_side)
         if card:
+            self._bump_autodetect_generation(self.active_side)
             card.turns = 0
             card.points = full_quad(*card.source_size)
             card.radius = 0

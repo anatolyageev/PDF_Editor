@@ -4463,3 +4463,58 @@ def test_close_during_print_preparation_cleans_pages_without_submitting(
     assert window._closed
     assert jobs and all(not os.path.exists(job.directory.name) for job in jobs)
     assert not os.path.exists(printer.outputFileName())
+
+
+def test_autodetect_honors_generation_and_manual_draft_without_overwriting(
+    qtbot, tmp_path, synthetic_card
+):
+    window, controller = _setup_front_with_controller(qtbot, tmp_path, synthetic_card)
+    card = window.cards["front"]
+    manual_pts = ((20.0, 20.0), (800.0, 25.0), (795.0, 510.0), (25.0, 505.0))
+    window.selection_changed(manual_pts)
+    controller.drain()
+    assert card.points == manual_pts
+
+    stale_pts = ((100.0, 100.0), (500.0, 100.0), (500.0, 400.0), (100.0, 400.0))
+    fresh_pts = ((30.0, 35.0), (780.0, 40.0), (775.0, 495.0), (35.0, 490.0))
+
+    # 1. Newer autodetect request supersedes an earlier in-flight autodetect result.
+    window.autodetect()
+    assert len(controller.pending) == 1
+    first_task = controller.pending[-1]
+    window.autodetect()
+    assert len(controller.pending) == 2
+    second_task = controller.pending[-1]
+
+    first_task.success(stale_pts)
+    assert card.points == manual_pts
+    second_task.success(fresh_pts)
+    controller.drain()
+    assert card.points == fresh_pts
+
+    # 2. Starting manual 4-point entry supersedes an in-flight autodetect without overwriting draft.
+    window.selection_changed(manual_pts)
+    controller.drain()
+    window.autodetect()
+    superseded_task = controller.pending[-1]
+    window.pick_points()
+    assert window.is_drafting() and window.draft_side == "front"
+
+    superseded_task.success(stale_pts)
+    assert card.points == manual_pts
+    assert window.is_drafting() and window.draft_side == "front"
+    qtbot.keyClick(window.editor, Qt.Key.Key_Escape)
+    controller.drain()
+    assert not window.is_drafting()
+    assert card.points == manual_pts
+
+    # 3. Abstention (None) preserves manual selection, allows immediate 4-point pick,
+    #    and never claims an uncalibrated percentage confidence score.
+    window.autodetect()
+    abstain_task = controller.pending[-1]
+    abstain_task.success(None)
+    assert card.points == manual_pts
+    assert "%" not in window.statusBar().currentMessage()
+    window.pick_points()
+    assert window.is_drafting()
+    window.close()

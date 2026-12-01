@@ -21,7 +21,7 @@ entry point calls `cardprint.app:main`. The project uses a `src/` layout and Hat
 | [app.py](../src/cardprint/app.py) | QApplication, `multiprocessing.freeze_support()`, Russian locale, Fusion style, persisted Light/Dark theme startup, Wayland selection when its socket is available, and MainWindow startup. |
 | [pdf_worker.py](../src/cardprint/pdf_worker.py) | Single spawned PyMuPDF child process, serializable IPC requests/results (discovery, page rendering, password-aware Mode 2 PDF inspection/thumbnail/page render including permission/`AcroForm` widgets/`AcroForm/CO`/TOC/attachments, overlay & native widget export with `set_rotation(0)` coordinate wrapper, single-doc `select()` and multi-source `insert_pdf()`/`select()` `page_plan` assembly, and explicit `retain`/`decrypt`/`new_password` encryption export policies), request coalescing, crash recovery, and byte-bounded `ByteLRUCache` (32 MiB thumbnails / 128 MiB display pages; passworded requests bypass disk/RAM IPC caches). No Qt dependency or top-level PyMuPDF import. |
 | [pdf_editor.py](../src/cardprint/pdf_editor.py) | Pure-Python PDF Editor session model (`PdfDocumentSession`, `PdfPageState`, `PdfFormFieldState`, `PdfEncryptionStatus`, `PdfTextOverlay`, `PdfWhiteoutOverlay`, `PdfStampOverlay`, `PdfInkOverlay`, `PdfImageOverlay`), per-source in-memory credentials (excluded from `repr()` and Undo history), owner-password unlock, non-destructive reorder/rotate/delete/merge page operations with structural-loss warnings, deterministic overlay stacking (`ordered_page_overlays`), multi-widget parent-group synchronization, `PdfPageCoordinateAdapter` (unrotated CropBox points ↔ display/pixmap/viewport/MediaBox), lazy render freshness, and `export_edited_pdf` via `pdf_worker` + `atomic_write_file` (retaining `OriginalGuard` on deleted sources). No Qt or PyMuPDF dependency. |
-| [imaging.py](../src/cardprint/imaging.py) | Source, import, EXIF, batched PDF discovery via `pdf_worker`, pixel loading, contour detection, rotation, perspective correction, and white rounded corners. No Qt or top-level PyMuPDF dependency. |
+| [imaging.py](../src/cardprint/imaging.py) | Source, import, EXIF, batched PDF discovery via `pdf_worker`, pixel loading, multi-strategy `detect_quad` (downscaled gray/CLAHE/chromatic Lab Canny, border-Lab Otsu distance, adaptive Gaussian thresholding, Lab gradient contours, boundary step/sharpness/crispness scoring, outer-card nesting resolution, and `None` abstention on temporary copies only), rotation, perspective correction, and white rounded corners. No Qt or top-level PyMuPDF dependency. |
 | [geometry.py](../src/cardprint/geometry.py) | ViewTransform, Quad, corner validation, CardSize, Layout, Placement, arrange, position_group, safe millimetre crop-mark segments, and `TextAnnotation`/`TextLayout` models. Independent of the UI. |
 | [fonts.py](../src/cardprint/fonts.py) | Packaged Cyrillic TrueType resolver (`assets/fonts/`), cmap glyph validation, thread-safe ReportLab TTF registration, Pillow font loader, and shared `TextLayout` engine. No Qt or PyMuPDF dependency. |
 | [project.py](../src/cardprint/project.py) | Bounded Mode 1 JSON v2 validation and explicit v1 migration, stable source/page/slot/sheet identities, relative paths, presets and page-local annotations, parameter-only save, source fingerprint/relink/authentication checks and temporary session construction. No Qt or PyMuPDF dependency. |
@@ -35,7 +35,7 @@ entry point calls `cardprint.app:main`. The project uses a `src/` layout and Hat
 | [ui/tasks.py](../src/cardprint/ui/tasks.py) | `QRunnable` `Task` for pure image work and `PdfTaskBridge` (`error` + `error_exception` signals) for delivering `PdfWorkerClient` results onto the GUI thread. |
 | [ui/printing.py](../src/cardprint/ui/printing.py) | Immutable print capture, native print dialog, temporary 300 DPI pages, physical-size/printable-area preflight, and task-owned QPrinter/QPainter spooling. PDF preparation uses the existing export/process boundary. |
 | [tests/](../tests/) | Geometry, model, worker, processing, export, and Qt integration tests using artificial data. |
-| [scripts/](../scripts/) | Example generation and a GUI smoke test that saves screenshots and exports. |
+| [scripts/](../scripts/) | Example generation, artificial contour detection benchmark (`benchmark_detection.py`), and a GUI smoke test that saves screenshots and exports. |
 
 `Card` and the geometry/layout models are separated from the UI. PDF Editor project persistence is not implemented; `.cardprint` currently covers Mode 1 only.
 
@@ -212,6 +212,8 @@ Several independent counters, caches, and state fields protect result freshness 
   pre-dialog export validations cannot open stale save dialogs.
 - `_side_selection_seq`: prevents a late background side load from switching `active_side`
   after the user has explicitly selected another `SideSlotCard`.
+- `_autodetect_generation`: rejects superseded background `detect_quad` completions
+  or errors whenever a newer detection runs or manual four-point / handle editing starts.
 
 `invalidate_sheet` clears the ready `Sheet` and disables export. Export becomes
 available only after current processing and successful `arrange` validation.

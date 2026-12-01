@@ -62,7 +62,7 @@ This backlog breaks down the planned v0.2+ design improvements and PDF writing/e
 | `T-16` | M4 · Productivity | Add `.cardprint` project save/load preserving parameters and annotations | `DONE` | `T-08`, `T-21` |
 | `T-15` | M4 · Productivity | Add verified/user size presets and multi-card / multi-page A4 layout support | `DONE` | `T-06`, `T-16` |
 | `T-17` | M4 · Productivity | Add direct printing with explicit scale and printable-area handling | `DONE` | `T-06`, `T-11` |
-| `T-22` | M4 · Productivity | Improve contour detection with an artificial benchmark | `TODO` | `T-19` |
+| `T-22` | M4 · Productivity | Improve contour detection with an artificial benchmark | `DONE` | `T-19` |
 
 ---
 
@@ -523,7 +523,7 @@ Observed T-17 verification (2026-12-01): `uv run pytest -q tests/test_printing.p
 
 ### `T-22`: Improve contour detection with an artificial benchmark
 
-- **Status:** `TODO`
+- **Status:** `DONE` (2026-12-01)
 - **Depends on:** `T-19`
 - **Target files:** `src/cardprint/imaging.py`, `tests/test_imaging.py`, artificial demo/benchmark scripts as needed
 - **Goal:** Improve automatic corner proposals independently of printing or PDF Editor features.
@@ -533,6 +533,8 @@ Observed T-17 verification (2026-12-01): `uv run pytest -q tests/test_printing.p
   - Return `None` when uncertain; keep manual four-point correction immediately available and avoid displaying an uncalibrated confidence score as proof of correctness.
   - Verify original-array/file invariance and existing detection regressions. Keep expensive detection off the GUI thread and honor current request generations.
 - **Verification:** Target imaging tests and the recorded artificial benchmark, then the full quality gate.
+
+Observed T-22 verification (2026-12-01): `uv run python scripts/benchmark_detection.py` improved overall accurate detection (`max_err <= 15 px`) from **16/24** (`89.83 px` mean / `431.92 px` max, `4.2%` pos abstention, `0.00%` neg FP, `1.2 ms`) to **21/24** (`9.62 px` mean / `16.46 px` max, `0.0%` pos abstention, `0.00%` neg FP, `24.5 ms`); `uv run pytest -q tests/test_imaging.py tests/test_ui.py` **89 passed, 1 warning** (`72.42s`); `uv run pytest -q` **232 passed, 1 warning** plus shutdown `BytesIO` warning (`105.77s`); `uv run ruff check src tests scripts` passed and **32 files** passed format checking (Qt `offscreen`; native Windows/macOS not tested).
 
 ## Review Record — 2026-11-27
 

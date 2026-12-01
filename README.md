@@ -138,7 +138,13 @@ QT_QPA_PLATFORM=wayland uv run pytest -q tests/test_ui.py
 uv run python scripts/make_demo.py
 ```
 
-В `demo/` появятся `front.png`, `back.png` и `two_pages.pdf`. Скрипт не заменяет существующие примеры. Для проверки интерфейса с сохранением снимков окна и экспортов:
+В `demo/` появятся `front.png`, `back.png` и `two_pages.pdf`. Скрипт не заменяет существующие примеры. Воспроизводимый синтетический бенчмарк автоопределения контура (`detect_quad` на сложных фонах и отказ на пустых/некарточных кадрах):
+
+```bash
+uv run python scripts/benchmark_detection.py
+```
+
+Для проверки интерфейса с сохранением снимков окна и экспортов:
 
 ```bash
 QT_QPA_PLATFORM=wayland uv run python scripts/gui_smoke.py
