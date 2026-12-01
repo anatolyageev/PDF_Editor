@@ -1636,3 +1636,60 @@ def test_non_destructive_page_reorder_rotate_delete_and_merge_with_different_pas
 
     assert hashlib.sha256(src_a.read_bytes()).hexdigest() == digest_a
     assert hashlib.sha256(src_b.read_bytes()).hexdigest() == digest_b
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("change", ["rewrite", "remove"])
+def test_source_change_after_staging_prevents_pdf_publication(
+    tmp_path, monkeypatch, existing, change
+):
+    first, second = tmp_path / "first.pdf", tmp_path / "second.pdf"
+    _make_vector_pdf(first, pages=1)
+    _make_vector_pdf(second, pages=1)
+    guard = OriginalGuard()
+    worker = PdfWorkerClient()
+    target = tmp_path / "output.pdf"
+    if existing:
+        target.write_bytes(b"previous destination")
+    try:
+        session = PdfDocumentSession.open(first, worker=worker, original_guard=guard)
+        session.merge_pdf(second, worker=worker)
+        real_export = worker.export_edited_pdf
+        staged = []
+
+        def mutate_after_worker_validation(request):
+            info = real_export(request)
+            staged.append(Path(request.output_path))
+            assert staged[-1].exists()
+            if change == "rewrite":
+                _make_vector_pdf(second, pages=2)
+            else:
+                second.unlink()
+            return info
+
+        monkeypatch.setattr(worker, "export_edited_pdf", mutate_after_worker_validation)
+        with pytest.raises(SourceChangedError):
+            export_edited_pdf(
+                session.snapshot(), target, overwrite=existing, worker=worker, original_guard=guard
+            )
+        assert staged and all(not p.exists() for p in staged)
+        if existing:
+            assert target.read_bytes() == b"previous destination"
+        else:
+            assert not target.exists()
+        assert not list(tmp_path.glob(".cardprint-*.tmp"))
+    finally:
+        worker.shutdown()
+
+
+def test_signature_loader_registers_original_for_headless_exports(tmp_path):
+    from cardprint.export import atomic_write_file
+
+    signature = tmp_path / "signature.png"
+    Image.new("RGBA", (40, 20), (0, 0, 0, 128)).save(signature)
+    original = signature.read_bytes()
+    data, width, height = load_png_signature_bytes(signature)
+    assert (data, width, height) == (original, 40, 20)
+    with pytest.raises(OriginalOverwriteError):
+        atomic_write_file(signature, lambda p: p.write_bytes(b"replacement"), overwrite=True)
+    assert signature.read_bytes() == original

@@ -299,7 +299,9 @@ def validate_png_bytes(png_bytes: bytes) -> tuple[int, int]:
         raise ValueError("Не удалось прочитать изображение PNG-подписи.") from exc
 
 
-def load_png_signature_bytes(path: str | Path) -> tuple[bytes, int, int]:
+def load_png_signature_bytes(
+    path: str | Path, *, original_guard: OriginalGuard | None = None
+) -> tuple[bytes, int, int]:
     """Read and validate a local PNG signature image without writing or copying assets."""
     target = Path(path)
     if not target.is_file():
@@ -308,6 +310,8 @@ def load_png_signature_bytes(path: str | Path) -> tuple[bytes, int, int]:
         raise ValueError("Размер файла PNG-подписи превышает допустимый предел (16 МиБ).")
     data = target.read_bytes()
     width, height = validate_png_bytes(data)
+    guard = original_guard if original_guard is not None else get_default_original_guard()
+    guard.register(target)
     return data, width, height
 
 
@@ -1869,9 +1873,16 @@ def export_edited_pdf(
         if info.page_count != len(snap.pages):
             raise ValueError("Сохраняемый PDF не прошёл проверку количества страниц.")
 
+    def validate_sources_before_publication(_staging_path: Path) -> None:
+        # The worker has validated the staged PDF, but source files may have
+        # changed while it was rendering/writing. Use the captured fingerprints.
+        for _, src in snap.sources:
+            guard.validate_source(src.path, expected=src.fingerprint)
+
     return atomic_write_file(
         target,
         writer_fn,
         overwrite=overwrite,
+        validator_fn=validate_sources_before_publication,
         original_guard=guard,
     )

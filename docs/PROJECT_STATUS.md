@@ -1,6 +1,6 @@
 # Project Status and Handoff
 
-Updated: **2026-11-30**. Version in `pyproject.toml`: **0.1.0**.
+Updated: **2026-12-01**. Version in `pyproject.toml`: **0.1.0**.
 This is persistent context for a new chat; understanding the project does not require
 access to the original conversation.
 
@@ -41,6 +41,37 @@ Refinements fixed races between rotation, settings, and background processing;
 kept invalid-selection errors visible during layout changes; made PDF page numbers
 visible beneath thumbnails; rejected corner ordering that would mirror the document;
 and added export support for filesystems without hard links.
+
+### PDF Editor review fixes (2026-12-01)
+
+- Opening another PDF captures the current session identity, revision and pending
+  text overrides. Immediately before accepting the inspected replacement, the GUI
+  rechecks them and checks active canvas gestures. If new edits/drafts arrived
+  during loading, replacement is cancelled with a Russian status message; the
+  current document, edits, history and saved checkpoint remain intact. Initial
+  discard consent (including a forced open) never authorizes later edits to be lost.
+- Valid PNG signature imports now register the original with `OriginalGuard` in
+  the core loader and with the host's `original_paths` in the GUI. Signature paths
+  and aliases stay protected across overlay deletion/Undo and workspace switching.
+  The loader accepts an optional guard and otherwise uses the default shared guard.
+- Replaced the unbounded Mode 2 `_page_images` dictionary with the shared byte-LRU
+  implementation, default **64 MiB**, with conservative four-byte-per-pixel Pillow
+  RGB accounting. Cache hits update recency; evicted pages are rendered again and
+  oversized pages display without being retained. Rotation remains part of the key.
+  Replacement clears the cache; shutdown clears it and the canvas/thumbnail references.
+  This bounds retained page rasters, not total process RSS or the thumbnail rail.
+- `export_edited_pdf` now supplies an `atomic_write_file` validator that rechecks
+  every captured source fingerprint after worker staging/validation and before
+  publication. Source modification/removal rejects the output, preserves an existing
+  destination, and removes ordinary-error staging files. The check covers merged
+  sources as well as a single-source document, independently of the GUI.
+- Regression fixtures are artificial and completions are controlled deterministically:
+  edits after initial discard consent, text and invalid-text drafts, active ink,
+  signature/A4 export protection, 41-page LRU eviction and rerender/rotation,
+  oversized uncached display, and merged-source changes after staged PDF creation.
+- `T-17` remains the next unstarted backlog task; these are fixes to existing features.
+- Verification: full suite **210 passed**; Ruff lint and formatting passed.
+  Exact checks and the pre-existing finalization warning are recorded below.
 
 ### `T-15` (2026-11-30) — Size presets and multi-card/multi-sheet A4
 
@@ -519,6 +550,22 @@ reported against commit `051d9b5` before proceeding to `T-02`:
   radio, calculated, JavaScript, digital-signature, and XFA fields.
 
 ## Recorded implementation verification
+
+PDF Editor review fixes on **2026-12-01** (Linux, Python **3.14.2**, Qt `offscreen`):
+
+| Check actually run | Result |
+| --- | --- |
+| New regression selection in `tests/test_ui.py` and `tests/test_pdf_editor.py` | Initially **10 passed, 1 failed**, 84 deselected: the cache test itself refreshed LRU recency before asserting eviction; corrected the test ordering. |
+| `uv run pytest -q tests/test_ui.py -k 'page_cache_bounds'` | **1 passed**, 72 deselected after correcting the test. |
+| `uv run pytest -q` | **210 passed**, **1 warning** in the summary (`72.67s`), plus a shutdown finalization warning. Repeated with captured output because the preceding full-run result was unavailable. |
+| `uv run ruff check src tests scripts` | All checks passed. |
+| `uv run ruff format --check src tests scripts` | **29 files** already formatted. |
+
+The warning emissions concern the previously recorded `BytesIO` finalization
+`BufferError: Existing exports of data: object cannot be re-sized`; no suppression
+was added. Relative documentation links and `git diff --check` passed. No native
+display/Windows/macOS, standalone GUI smoke, printer or peak-RSS checks were run.
+Cache regressions verify retained-byte accounting and eviction, not total process RSS.
 
 T-15 verification on **2026-11-30** (Linux, Python **3.14.2**, Qt `offscreen`):
 

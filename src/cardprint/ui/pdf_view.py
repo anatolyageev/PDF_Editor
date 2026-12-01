@@ -95,6 +95,7 @@ from ..pdf_editor import (
 )
 from ..pdf_worker import (
     DEFAULT_THUMBNAIL_BATCH_SIZE,
+    ByteLRUCache,
     ExportEncryptionSpec,
     InspectPdfDetailedRequest,
     PdfDetailedInfo,
@@ -109,6 +110,8 @@ from .editor import pixmap
 from .icons import render_svg_icon
 from .theme import ThemePalette, get_palette, set_widget_property
 from .window import PdfWorkspaceBase
+
+PDF_PAGE_IMAGE_CACHE_BYTES = 64 * 1024 * 1024
 
 PAGE_ID_ROLE = Qt.ItemDataRole.UserRole + 10
 _QT_FONT_FAMILIES: dict[str, str] = {}
@@ -1730,7 +1733,13 @@ class PdfEditorWidget(PdfWorkspaceBase):
     is_placeholder: bool = False
     mode_label: str = "Редактор PDF"
 
-    def __init__(self, parent=None, *, render_scale: float = 1.5):
+    def __init__(
+        self,
+        parent=None,
+        *,
+        render_scale: float = 1.5,
+        page_cache_bytes: int = PDF_PAGE_IMAGE_CACHE_BYTES,
+    ):
         super().__init__(parent)
         self.setObjectName("pdf_editor_workspace")
         self.setAccessibleName("Рабочая область редактирования PDF")
@@ -1751,7 +1760,7 @@ class PdfEditorWidget(PdfWorkspaceBase):
         self._form_text_dirty_for_history = False
         self._active_stamp_kind = "check"
         self._date_provider = date.today
-        self._page_images: dict[tuple[str, int], Image.Image] = {}
+        self._page_images = ByteLRUCache(page_cache_bytes)
         self._page_thumbnails: dict[tuple[str, int], QPixmap] = {}
         self._confirmed_warning_keys: set[tuple[str, ...]] = set()
         self._overlay_errors: dict[str, str] = {}
@@ -2309,6 +2318,9 @@ class PdfEditorWidget(PdfWorkspaceBase):
     def shutdown(self) -> None:
         self._closed = True
         self.cancel_pending()
+        self._page_images.clear()
+        self._page_thumbnails.clear()
+        self.canvas.clear_page()
 
     def open_action_label(self) -> str:
         return "Открыть PDF"
@@ -2526,6 +2538,9 @@ class PdfEditorWidget(PdfWorkspaceBase):
         self.canvas.cancel_drag(emit=False)
         self.set_tool("select")
 
+        replacement_session = self.session
+        replacement_revision = self.session.revision if self.session is not None else None
+        replacement_drafts = dict(self._draft_text_overrides)
         resolved = target.resolve()
         self.host.register_original(resolved)
         if self.session is not None:
@@ -2547,6 +2562,21 @@ class PdfEditorWidget(PdfWorkspaceBase):
 
                 def on_inspect_done(info: PdfDetailedInfo) -> None:
                     if self._closed or open_seq != self._open_seq or self.host is None:
+                        return
+                    if (
+                        self.session is not replacement_session
+                        or (
+                            self.session is not None
+                            and self.session.revision != replacement_revision
+                        )
+                        or self._draft_text_overrides != replacement_drafts
+                        or self.canvas.is_dragging
+                    ):
+                        # Initial discard consent cannot cover edits made while B was loading.
+                        self.host.statusBar().showMessage(
+                            "Открытие другого PDF отменено: во время загрузки появились новые правки. "
+                            "Текущий документ сохранён в редакторе; повторите открытие после завершения правок."
+                        )
                         return
                     sess_gen = _next_session_generation()
                     src_id = _next_source_id()
@@ -3076,7 +3106,9 @@ class PdfEditorWidget(PdfWorkspaceBase):
             if cur_page is None or cur_page.extra_turns != req_extra_turns:
                 return
             img = rendered.to_pil()
-            self._page_images[(req_page_id, req_eff_rot)] = img
+            # Pillow RGB storage uses four bytes per pixel internally. The current
+            # canvas/pixmap is separate; oversized pages may display without caching.
+            self._page_images.put((req_page_id, req_eff_rot), img, img.width * img.height * 4)
             self.canvas.set_page(
                 cur_page.adapter,
                 img,
@@ -3415,10 +3447,13 @@ class PdfEditorWidget(PdfWorkspaceBase):
         if not path:
             return None
         try:
-            png_bytes, img_w, img_h = load_png_signature_bytes(path)
+            png_bytes, img_w, img_h = load_png_signature_bytes(
+                path, original_guard=self.host.original_guard
+            )
         except ValueError as exc:
             self.host.show_error(str(exc))
             return None
+        self.host.register_original(Path(path))
         return self.place_png_signature(png_bytes, img_w, img_h)
 
     def rotate_current_page(self) -> None:

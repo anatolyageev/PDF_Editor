@@ -2828,7 +2828,7 @@ def test_pdf_editor_ui_stale_results_document_replacement_mode_switch_and_save_c
                 )
             )
     queued_pdf.clear()
-    img_b = pdf_ws._page_images[(sess_b.pages[0].page_id, 0)]
+    img_b = pdf_ws._page_images.get((sess_b.pages[0].page_id, 0))
 
     # 3. Late success AND late error from Doc A must be completely ignored without modifying Doc B or alerting.
     for req_a, ok_a, err_a in pending_a:
@@ -2840,7 +2840,7 @@ def test_pdf_editor_ui_stale_results_document_replacement_mode_switch_and_save_c
             err_a("Устаревшая ошибка A")
     assert pdf_ws.session is sess_b
     assert not errors
-    assert pdf_ws._page_images[(sess_b.pages[0].page_id, 0)] is img_b
+    assert pdf_ws._page_images.get((sess_b.pages[0].page_id, 0)) is img_b
 
     # 4. Mode switching while both Mode 1 and Mode 2 are dirty preserves state, zoom, selection, and Undo.
     pdf_ws.canvas.zoom(1.4)
@@ -4112,3 +4112,189 @@ def test_multi_png_whole_set_confirmation_original_protection_and_snapshot(
     assert errors and "оригинал" in errors[-1]
     assert not (tmp_path / "set_003.png").exists()
     window.close()
+
+
+def _setup_pdf_with_controlled_requests(qtbot, tmp_path, monkeypatch, *, pages=2):
+    from cardprint.pdf_worker import InspectPdfDetailedRequest
+
+    source = tmp_path / "controlled.pdf"
+    _make_multipage_pdf(source, pages=pages)
+    window = MainWindow()
+    qtbot.addWidget(window)
+    controller = ManualTaskController(window)
+    queued = []
+    errors = []
+    monkeypatch.setattr(window, "show_error", errors.append)
+
+    def submit_pdf(request, success, error=None, **kwargs):
+        queued.append((request, success, error or window.show_error))
+
+    monkeypatch.setattr(window, "submit_pdf", submit_pdf)
+    window.set_mode(MODE_PDF)
+    workspace = window.pdf_workspace
+    assert workspace.open_pdf(source)
+    controller.drain()
+    request, success, _ = queued.pop(0)
+    assert isinstance(request, InspectPdfDetailedRequest)
+    success(window.pdf_worker.inspect_pdf_detailed(source))
+    queued.clear()  # Thumbnail/display completion is controlled explicitly by each test.
+    return window, controller, workspace, queued, errors
+
+
+@pytest.mark.parametrize("edit", ["text", "invalid_text", "ink", "after_discard_consent"])
+def test_pdf_replacement_preserves_edits_made_during_loading(qtbot, tmp_path, monkeypatch, edit):
+    window, controller, workspace, queued, errors = _setup_pdf_with_controlled_requests(
+        qtbot, tmp_path, monkeypatch
+    )
+    old_session = workspace.session
+    baseline = workspace.place_text_at(20, 20, text="До загрузки")
+    assert baseline is not None
+    if edit != "after_discard_consent":
+        workspace._saved_pages = old_session.pages
+    prompts = []
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *a: prompts.append(a[2]) or QMessageBox.StandardButton.Yes
+    )
+    replacement = tmp_path / "replacement.pdf"
+    _make_multipage_pdf(replacement, pages=1)
+    queued.clear()
+    assert workspace.open_pdf(replacement)
+    controller.drain()
+    request, complete, _ = queued.pop(0)
+    assert len(prompts) == (1 if edit == "after_discard_consent" else 0)
+    if edit in ("text", "after_discard_consent"):
+        added = workspace.place_text_at(20, 65, text="Во время загрузки")
+        assert added is not None
+    elif edit == "invalid_text":
+        workspace.text_edit.setPlainText("")
+        assert workspace._draft_text_overrides
+    else:
+        workspace.canvas._ink_points = [(12, 12), (20, 20)]
+    pages = old_session.pages
+    history = workspace.history.current
+    saved = workspace._saved_pages
+    drafts = dict(workspace._draft_text_overrides)
+    complete(window.pdf_worker.inspect_pdf_detailed(request.path))
+    assert workspace.session is old_session
+    assert workspace.session.pages == pages
+    assert workspace.history.current == history
+    assert workspace._saved_pages == saved
+    assert workspace._draft_text_overrides == drafts
+    assert "отменено" in window.statusBar().currentMessage()
+    if edit == "ink":
+        assert workspace.canvas._ink_points == [(12, 12), (20, 20)]
+    assert not errors
+    # A fresh explicit open still succeeds when no further edits arrive.
+    queued.clear()
+    assert workspace.open_pdf(replacement, force=True)
+    controller.drain()
+    request, complete, _ = queued.pop(0)
+    complete(window.pdf_worker.inspect_pdf_detailed(request.path))
+    assert workspace.session is not old_session
+    assert workspace.session.page_count == 1
+    window.close()
+
+
+def test_png_signature_original_stays_protected_across_workspaces_and_removal(
+    qtbot, tmp_path, monkeypatch, synthetic_card
+):
+    window, controller, workspace, queued, errors = _setup_pdf_with_controlled_requests(
+        qtbot, tmp_path, monkeypatch
+    )
+    signature = tmp_path / "signature.png"
+    Image.new("RGBA", (80, 40), (10, 20, 30, 150)).save(signature)
+    original = signature.read_bytes()
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **kw: (str(signature), ""))
+    overlay = workspace.open_png_signature_dialog()
+    assert overlay is not None
+    assert signature in window.original_paths
+    assert window.original_guard.is_protected(signature)
+    workspace.delete_overlay(overlay.id)
+    workspace.undo()
+    workspace.redo()
+    assert window.original_guard.is_protected(signature)
+    alias = tmp_path / "signature-alias.png"
+    alias.symlink_to(signature)
+    assert window.original_guard.is_protected(alias)
+    card = tmp_path / "card.png"
+    synthetic_card.save(card)
+    window.set_mode(MODE_CARDS)
+    window.import_paths([card])
+    controller.drain()
+    window.assign_selected("front")
+    controller.drain()
+    prompts = []
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *a: prompts.append(True) or QMessageBox.StandardButton.Yes
+    )
+    for path in (signature, alias):
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **kw: (str(path), ""))
+        window.save("png")
+        controller.drain()
+        assert signature.read_bytes() == original
+    assert len(errors) == 2 and all("оригинал" in error for error in errors)
+    assert not prompts
+    assert window.checkpoints.last_export_record() is None
+    window.close()
+
+
+def test_pdf_ui_page_cache_bounds_lru_rotation_and_uncached_large_page(
+    qtbot, tmp_path, monkeypatch
+):
+    from cardprint.pdf_worker import RenderedImage, RenderEditorPageRequest
+    from cardprint.ui.pdf_view import PDF_PAGE_IMAGE_CACHE_BYTES
+
+    window, controller, workspace, queued, errors = _setup_pdf_with_controlled_requests(
+        qtbot, tmp_path, monkeypatch, pages=41
+    )
+    cache = workspace._page_images
+    assert cache.max_bytes == PDF_PAGE_IMAGE_CACHE_BYTES == 64 * 1024 * 1024
+    width, height = 330, 210
+    raster = RenderedImage(width, height, bytes([255]) * (width * height * 3))
+    page_bytes = width * height * 4  # Conservative accounting for Pillow RGB storage.
+    cache.max_bytes = page_bytes * 2
+    page_ids = [p.page_id for p in workspace.session.pages]
+
+    def visit(index):
+        queued.clear()
+        if workspace.pages_list.currentRow() == index:
+            workspace._render_current_page(preserve_view=False)
+        else:
+            workspace.pages_list.setCurrentRow(index)
+        requests = [
+            (r, success) for r, success, _ in queued if isinstance(r, RenderEditorPageRequest)
+        ]
+        for _, success in requests:
+            success(raster)
+        assert cache.current_bytes <= cache.max_bytes
+        assert workspace.canvas._pixmap_item is not None
+        return requests
+
+    for index in range(41):
+        assert visit(index)
+    assert cache.entry_count == 2
+    assert cache.current_bytes == 2 * page_bytes
+    assert cache.evictions == 39
+    assert not visit(39)  # Touch the older entry: it must now be most recently used.
+    assert visit(0)  # Evicted pages render again, without losing the session.
+    assert cache.get((page_ids[40], 0)) is None
+    assert cache.get((page_ids[39], 0)) is not None
+    assert cache.get((page_ids[0], 0)) is not None  # Keep the current rotation most recent.
+    queued.clear()
+    workspace.rotate_current_page()
+    render_request, callback, _ = next(
+        item for item in queued if isinstance(item[0], RenderEditorPageRequest)
+    )
+    assert render_request.extra_turns == 1
+    callback(RenderedImage(height, width, raster.rgb_bytes))
+    assert cache.get((page_ids[0], 90)) is not None
+    assert cache.get((page_ids[0], 0)) is not None
+    assert workspace.session.page_count == 41
+    cache.clear()
+    cache.max_bytes = 1
+    assert visit(2)
+    assert cache.entry_count == cache.current_bytes == 0
+    assert workspace.canvas._pixmap_item is not None  # Display without retaining an oversized page.
+    assert not errors
+    window.close()
+    assert cache.current_bytes == 0

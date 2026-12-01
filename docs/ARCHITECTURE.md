@@ -1,6 +1,6 @@
 # CardPrint Architecture
 
-This document describes version `0.1.0` as of 2026-11-30.
+This document describes version `0.1.0` as of 2026-12-01.
 Entry points: [README](../README.md), [agent instructions](../AGENTS.md),
 [project status](PROJECT_STATUS.md).
 
@@ -217,6 +217,24 @@ available only after current processing and successful `arrange` validation.
 Selection errors persist in `Card.error`; changing the gap does not clear them.
 Already-running work is not forcibly interrupted; obsolete results are ignored.
 
+### PDF Editor replacement and display-cache guards
+
+`PdfEditorWidget.open_pdf` captures the outgoing session object/revision and pending
+text overrides after the initial discard decision. Inspection completion checks
+that capture and active canvas gestures before swapping. Edits made while another
+PDF loads cancel the replacement with a status message; the active document, Undo
+history and saved checkpoint remain. The user can explicitly retry opening after
+finishing the edit. Existing request generations still reject superseded completions.
+
+Mode 2's GUI page rasters use `ByteLRUCache` independently of the PDF worker cache.
+The default budget is **64 MiB**, configurable with `page_cache_bytes` on
+`PdfEditorWidget`; keys are `(page_id, effective_rotation)`. Each RGB PIL image is
+charged conservatively at `width * height * 4` bytes. Cache hits refresh recency;
+evicted images are requested again through the worker; an over-budget single page
+is shown on the canvas without cache retention. Replacement/shutdown clear the
+cache. The current QPixmap, thumbnail rail and non-pixel object overhead are separate
+from this accounting; it is not an overall process memory limit.
+
 ## Save responsibilities
 
 `OriginalGuard` maintains an append-only registry of imported, assigned, and opened
@@ -257,6 +275,17 @@ checks `has_unsaved_changes` across both workspaces before discarding unexported
 auto-closes via `finish_workspace_export_close` while the other remains dirty). Zoom,
 pan, mode switches, and focus do not affect checkpoints, and undoing back to a matching
 checkpoint clears the dirty indicator.
+
+For PDF Editor export, the worker completes staged PDF validation before returning;
+`export_edited_pdf` then revalidates every source against the immutable export
+snapshot via the shared safe-save validator, before publication. This includes
+merged sources. A changed/missing source leaves the destination and dirty checkpoint
+unchanged and staging is cleaned up through the existing helper.
+
+`load_png_signature_bytes(path, *, original_guard=None)` registers successfully
+validated PNG originals with the supplied/default guard. The GUI also records them
+in the host's append-only `original_paths`; deleting the overlay or changing modes
+never authorizes overwriting the PNG or its file aliases.
 
 ## Mode 1 project persistence (T-16, extended by T-15)
 
