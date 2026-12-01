@@ -201,6 +201,7 @@ class PdfDocumentCapabilities:
     auth_level: int = 1
     has_toc: bool = False
     has_attachments: bool = False
+    can_print_high_resolution: bool = True
 
 
 @dataclass(frozen=True)
@@ -554,9 +555,13 @@ def _inspect_capabilities(
     is_encrypted = bool(was_encrypted or encryption_desc or getattr(doc, "is_encrypted", False))
     is_owner = auth_level in (4, 6)
     can_modify = True
+    can_print_high_resolution = True
     if is_encrypted and not is_owner:
         perms = int(getattr(doc, "permissions", 0))
         can_modify = bool(perms & (pymupdf_mod.PDF_PERM_MODIFY | pymupdf_mod.PDF_PERM_ANNOTATE))
+        can_print_high_resolution = bool(
+            perms & pymupdf_mod.PDF_PERM_PRINT and perms & pymupdf_mod.PDF_PERM_PRINT_HQ
+        )
     has_toc = False
     try:
         has_toc = bool(doc.get_toc())
@@ -608,6 +613,7 @@ def _inspect_capabilities(
         auth_level=int(auth_level),
         has_toc=has_toc,
         has_attachments=has_attachments,
+        can_print_high_resolution=can_print_high_resolution,
     )
 
 
@@ -801,6 +807,7 @@ def _resolve_export_encryption_kwargs(
         if enc.permissions is not None
         else (
             pymupdf_mod.PDF_PERM_PRINT
+            | pymupdf_mod.PDF_PERM_PRINT_HQ
             | pymupdf_mod.PDF_PERM_MODIFY
             | pymupdf_mod.PDF_PERM_ANNOTATE
             | pymupdf_mod.PDF_PERM_COPY

@@ -4298,3 +4298,168 @@ def test_pdf_ui_page_cache_bounds_lru_rotation_and_uncached_large_page(
     assert not errors
     window.close()
     assert cache.current_bytes == 0
+
+
+@pytest.mark.parametrize("mode", [MODE_CARDS, MODE_PDF])
+def test_print_cancel_and_draft_guards_leave_checkpoints_untouched(
+    qtbot, tmp_path, synthetic_card, monkeypatch, mode
+):
+    import cardprint.ui.window as window_module
+
+    if mode == MODE_CARDS:
+        window, controller = _setup_front_with_controller(qtbot, tmp_path, synthetic_card)
+    else:
+        window, controller, workspace, _, _ = _setup_pdf_with_controlled_requests(
+            qtbot, tmp_path, monkeypatch
+        )
+        workspace.place_text_at(20, 20, text="На печать")
+    prompts = []
+    errors = []
+    monkeypatch.setattr(window, "show_error", errors.append)
+    monkeypatch.setattr(window_module, "choose_printer", lambda *args: prompts.append(args) or None)
+    saved_cards = window.checkpoints.last_export_record()
+    saved_pdf = getattr(window.pdf_workspace, "_saved_pages", None)
+    window._sync_toolbar_for_active_mode()
+    assert window.print_action.isEnabled()
+    assert window.print_action.shortcut().toString() == "Ctrl+P"
+    window.print_action.trigger()
+    assert len(prompts) == 1 and not controller.pending and not window._print_busy
+    assert window.has_unsaved_changes()
+    assert window.checkpoints.last_export_record() == saved_cards
+    assert getattr(window.pdf_workspace, "_saved_pages", None) == saved_pdf
+    if mode == MODE_CARDS:
+        window.pick_points()
+    else:
+        workspace.text_edit.setPlainText("")  # Invalid pending text must not print old text.
+    assert not window.print_document()
+    assert len(prompts) == 1 and errors
+    window.close()
+
+
+def _test_print_device(monkeypatch, tmp_path):
+    from PySide6.QtPrintSupport import QPrinter
+
+    import cardprint.ui.window as window_module
+    from cardprint.ui.printing import set_paper
+
+    printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+    printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
+    printer.setOutputFileName(str(tmp_path / "printer-test.pdf"))
+    printer.setResolution(300)
+
+    def choose(_parent, sizes):
+        set_paper(printer, sizes[0])
+        return printer
+
+    # Only the test can use a file device; production choose_printer rejects it.
+    monkeypatch.setattr(window_module, "choose_printer", choose)
+    return printer
+
+
+def test_a4_print_snapshot_all_sheets_and_source_change_before_spooling(
+    qtbot, tmp_path, synthetic_card, monkeypatch
+):
+    import cardprint.ui.window as window_module
+
+    window, controller = _setup_front_with_controller(qtbot, tmp_path, synthetic_card)
+    window.template.setCurrentIndex(window.template.findData("grid"))
+    window.multi_page.setChecked(True)
+    controller.drain()
+    window.duplicate_active_card(8)
+    controller.drain()
+    assert len(window.sheets) > 1
+    printer = _test_print_device(monkeypatch, tmp_path)
+    errors = []
+    captured = []
+    jobs = []
+    real_prepare = window_module.prepare_print
+    monkeypatch.setattr(window, "show_error", errors.append)
+
+    def prepare(snapshot, *args, **kwargs):
+        captured.append(snapshot)
+        job = real_prepare(snapshot, *args, **kwargs)
+        jobs.append(job)
+        return job
+
+    monkeypatch.setattr(window_module, "prepare_print", prepare)
+    sheet_count = len(window.sheets)
+    assert window.print_document()
+    assert not window.print_document()  # One job owns its printer exclusively.
+    window.gap.setValue(20)  # Later edits cannot mutate the print snapshot.
+    controller.drain()
+    assert not errors
+    with pymupdf.open(printer.outputFileName()) as printed:
+        assert len(printed) == sheet_count
+    assert len(captured[0].sheets) == sheet_count
+    assert window.has_unsaved_changes() and window.checkpoints.last_export_record() is None
+    assert all(not os.path.exists(job.directory.name) for job in jobs)
+    # The final source check runs after page preparation and before QPainter.begin.
+    os.unlink(printer.outputFileName())
+    assert window.print_document()
+    controller.complete_at()  # prepare + preflight; spool is still pending
+    window.cards["front"].source.path.write_bytes(b"changed after preparation")
+    controller.drain()
+    assert errors and not os.path.exists(printer.outputFileName())
+    assert all(not os.path.exists(job.directory.name) for job in jobs)
+    assert not window._print_busy
+    window.close()
+
+
+def test_pdf_print_snapshot_survives_edits_and_mode_switch_without_marking_saved(
+    qtbot, tmp_path, monkeypatch
+):
+    import cardprint.ui.window as window_module
+
+    window, controller, workspace, _, errors = _setup_pdf_with_controlled_requests(
+        qtbot, tmp_path, monkeypatch
+    )
+    workspace.place_text_at(20, 20, text="На печать")
+    saved = workspace._saved_pages
+    printer = _test_print_device(monkeypatch, tmp_path)
+    snapshots = []
+    real_prepare = window_module.prepare_print
+
+    def prepare(snapshot, *args, **kwargs):
+        snapshots.append(snapshot)
+        return real_prepare(snapshot, *args, **kwargs)
+
+    monkeypatch.setattr(window_module, "prepare_print", prepare)
+    assert window.print_document()
+    workspace.place_text_at(20, 65, text="После начала печати")
+    window.set_mode(MODE_CARDS)
+    controller.drain()
+    assert not errors
+    assert len(snapshots[0].pdf.pages[0].overlays) == 1
+    assert len(workspace.session.pages[0].overlays) == 2
+    assert workspace._saved_pages == saved and workspace.is_dirty()
+    assert workspace.last_exported_path is None
+    assert window.checkpoints.last_export_record() is None
+    with pymupdf.open(printer.outputFileName()) as printed:
+        assert len(printed) == 2
+    window.close()
+
+
+def test_close_during_print_preparation_cleans_pages_without_submitting(
+    qtbot, tmp_path, synthetic_card, monkeypatch
+):
+    import cardprint.ui.window as window_module
+
+    window, controller = _setup_front_with_controller(qtbot, tmp_path, synthetic_card)
+    printer = _test_print_device(monkeypatch, tmp_path)
+    jobs = []
+    real_prepare = window_module.prepare_print
+
+    def prepare(*args, **kwargs):
+        job = real_prepare(*args, **kwargs)
+        jobs.append(job)
+        return job
+
+    monkeypatch.setattr(window_module, "prepare_print", prepare)
+    assert window.print_document()
+    window.close()
+    assert window._closing
+    controller.drain()
+    QApplication.processEvents()
+    assert window._closed
+    assert jobs and all(not os.path.exists(job.directory.name) for job in jobs)
+    assert not os.path.exists(printer.outputFileName())

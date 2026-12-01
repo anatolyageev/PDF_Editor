@@ -4158,6 +4158,15 @@ class PdfEditorWidget(PdfWorkspaceBase):
         self._sync_form_inspector()
         self._sync_status_and_errors()
 
+    def print_snapshot(self):
+        from .printing import PrintSnapshot
+
+        self._flush_pending_history()
+        self._revalidate_all_overlays()
+        if not self.can_save():
+            return None
+        return PrintSnapshot(pdf=self.session.snapshot())
+
     def save_document(self, *, close_on_success: bool = False) -> bool:
         if self.host is None or self._closed:
             return False

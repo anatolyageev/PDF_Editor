@@ -61,7 +61,7 @@ This backlog breaks down the planned v0.2+ design improvements and PDF writing/e
 | `T-14` | M3 · PDF Editor Mode | Add in-memory PDF password unlock and non-destructive page operations | `DONE` | `T-11`, `T-12`, `T-13` |
 | `T-16` | M4 · Productivity | Add `.cardprint` project save/load preserving parameters and annotations | `DONE` | `T-08`, `T-21` |
 | `T-15` | M4 · Productivity | Add verified/user size presets and multi-card / multi-page A4 layout support | `DONE` | `T-06`, `T-16` |
-| `T-17` | M4 · Productivity | Add direct printing with explicit scale and printable-area handling | `TODO` | `T-06`, `T-11` |
+| `T-17` | M4 · Productivity | Add direct printing with explicit scale and printable-area handling | `DONE` | `T-06`, `T-11` |
 | `T-22` | M4 · Productivity | Improve contour detection with an artificial benchmark | `TODO` | `T-19` |
 
 ---
@@ -503,7 +503,7 @@ format checking. Qt used `offscreen`; native Windows/macOS were not tested.
 
 ### `T-17`: Add direct printing with explicit scale and printable-area handling
 
-- **Status:** `TODO`
+- **Status:** `DONE` (2026-12-01)
 - **Depends on:** `T-06`, `T-11`
 - **Goal:** Request true physical-scale printing without silently fitting documents to the printer's page or promising unverified hardware behavior. Detection improvements are a separate task (`T-22`).
 - **Target files:**
@@ -516,6 +516,8 @@ format checking. Qt used `offscreen`; native Windows/macOS were not tested.
 - **Verification:**
   - `uv run pytest -q tests/test_export.py tests/test_ui.py`
   - `uv run pytest -q && uv run ruff check src tests scripts && uv run ruff format --check src tests scripts`
+
+Observed T-17 verification (2026-12-01): `uv run pytest -q tests/test_printing.py` **15 passed**; `uv run pytest -q tests/test_printing.py tests/test_export.py tests/test_ui.py` **111 passed** (plus shutdown `BytesIO` unraisable warning); `uv run pytest -q` **230 passed**, **1 warning** plus shutdown `BytesIO` unraisable warning (`90.61s`); `uv run ruff check src tests scripts` passed and **31 files** passed format checking. Qt used `offscreen` and Qt PDF paint device; native platform dialogs and physical ruler/printer calibration remain unverified.
 
 ---
 

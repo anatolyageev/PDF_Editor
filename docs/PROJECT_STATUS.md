@@ -42,6 +42,37 @@ kept invalid-selection errors visible during layout changes; made PDF page numbe
 visible beneath thumbnails; rejected corner ordering that would mirror the document;
 and added export support for filesystems without hard links.
 
+### `T-17` (2026-12-01) — Direct 100%-scale printing
+
+- Added `src/cardprint/ui/printing.py` (`PrintSnapshot`, `PrintPage`, `PreparedPrint`,
+  `content_bounds_mm`, `prepare_print`, `page_size`, `set_paper`, `choose_printer`,
+  `validate_native_output`, `selected_indices`, `validate_print_bounds`,
+  `preflight_print`, `page_device_rect`, `paint_print_job`) to support 100%-scale
+  physical printing without fit-to-page scaling.
+- Wired the shared Russian **«Печать → Печать…»** menu action (`Ctrl+P`) and
+  `print_document` in `src/cardprint/ui/window.py`, plus `PdfEditorWidget.print_snapshot`
+  in `src/cardprint/ui/pdf_view.py`. Captures immutable snapshots (`Sheet` pages
+  for Mode 1 with deduplicated `OriginalGuard` fingerprints, or `PdfSessionSnapshot`
+  for Mode 2) after flushing text history; draft states and invalid overlays block
+  printing, cancellation or printing never advances project/export checkpoints, and
+  only one print job owns `QPrinter` at a time.
+- Added `can_print_high_resolution` inspection and `PDF_PERM_PRINT_HQ` enforcement
+  in `src/cardprint/pdf_worker.py` (including enabling `PDF_PERM_PRINT_HQ` on newly
+  password-protected exports), rejecting high-res PDF printing when user permissions
+  forbid it until owner unlock.
+- `prepare_print` stages temporary 300 DPI pages sequentially (via `render_sheet`
+  for A4 sheets or `export_edited_pdf` + `PdfWorkerClient.render_editor_page` for
+  PDFs), converts CropBox/rotated sizes with `MM_TO_PT`, revalidates source
+  fingerprints before/after preparation and before spooling, and cleans temporary
+  directories on completion, cancellation, error, or close during preparation.
+  `preflight_print` validates selected paper sizes and exact nonwhite raster bounds
+  against device printable margins prior to `QPainter.begin` (no silent shrink).
+- Added 15 unit/device tests in `tests/test_printing.py` and 5 UI integration
+  tests in `tests/test_ui.py`, and updated [README.md](../README.md) and
+  [ARCHITECTURE.md](ARCHITECTURE.md).
+- Next ready task in [TASKS.md](TASKS.md): `T-22` (contour detection improvements);
+  not started.
+
 ### PDF Editor review fixes (2026-12-01)
 
 - Opening another PDF captures the current session identity, revision and pending
@@ -69,7 +100,6 @@ and added export support for filesystems without hard links.
   edits after initial discard consent, text and invalid-text drafts, active ink,
   signature/A4 export protection, 41-page LRU eviction and rerender/rotation,
   oversized uncached display, and merged-source changes after staged PDF creation.
-- `T-17` remains the next unstarted backlog task; these are fixes to existing features.
 - Verification: full suite **210 passed**; Ruff lint and formatting passed.
   Exact checks and the pre-existing finalization warning are recorded below.
 
@@ -551,7 +581,25 @@ reported against commit `051d9b5` before proceeding to `T-02`:
 
 ## Recorded implementation verification
 
-PDF Editor review fixes on **2026-12-01** (Linux, Python **3.14.2**, Qt `offscreen`):
+`T-17` verification on **2026-12-01** (Linux, Python **3.14.2**, Qt `offscreen`,
+PyMuPDF `1.28.2`, Qt PDF paint device):
+
+| Check actually run | Result and scope |
+| --- | --- |
+| `uv run ruff format src tests scripts` | 31 files left unchanged. |
+| `uv run ruff check src tests scripts` | All checks passed (after final edit and formatting). |
+| `uv run ruff format --check src tests scripts` | **31 files** already formatted (after final edit and formatting). |
+| `uv run pytest -q tests/test_printing.py tests/test_export.py tests/test_ui.py` | **111 passed** (`79.33s`) plus shutdown finalization warning (after final edit and formatting). |
+| `uv run pytest -q` | **230 passed**, **1 warning** plus shutdown finalization warning (`90.61s`), Qt `offscreen` (after final edit and formatting). |
+
+The warnings concern the previously recorded `BytesIO` finalization
+`BufferError: Existing exports of data: object cannot be re-sized`; no suppression
+was added. Prior to the final tiny permission/deduplication polish, targeted
+checks also passed (`tests/test_printing.py` 15 passed; `tests/test_export.py tests/test_ui.py`
+96 passed). Native platform dialogs, Windows/macOS, `scripts/gui_smoke.py`, and
+physical printer/ruler scale calibration remain unverified.
+
+Previous PDF Editor review fixes on **2026-12-01** (Linux, Python **3.14.2**, Qt `offscreen`):
 
 | Check actually run | Result |
 | --- | --- |
@@ -859,8 +907,10 @@ These describe the first version's boundaries, **not an approved implementation 
   the true aspect ratio is not automatically recovered from a perspective photo.
 - Parametric Undo/Redo is implemented for CardPrint Mode (50 steps / 256 MiB
   history-only budget); Mode 1 session save/restore is implemented in `.cardprint`.
-  PDF Editor project persistence and direct printing remain unimplemented.
-  Multiple card/source placement and multi-page output are implemented by T-15. Reset to original and opening exports are available.
+  Direct 100%-scale printing (`Ctrl+P`) is implemented using software Qt tests and
+  the Qt PDF paint device, while physical ruler/printer calibration and native
+  platform print dialogs remain unverified. PDF Editor project persistence remains
+  unimplemented. Multiple card/source placement and multi-page output are implemented by T-15. Reset to original and opening exports are available.
 - No specialized ICC/CMYK color management. The working representation is RGB.
 - Geometry supports front/back plus additional stable slots on one or more A4
   sheets. Single-card export remains available; page/card counts are shown explicitly.

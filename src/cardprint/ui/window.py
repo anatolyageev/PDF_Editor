@@ -129,6 +129,14 @@ from ..pdf_worker import (
 from ..project import ProjectSourceIssue, load_project, save_project
 from .editor import CORNER_LABELS, ImageView, SheetView, pixmap, to_qimage
 from .icons import render_svg_icon
+from .printing import (
+    PrintSnapshot,
+    choose_printer,
+    paint_print_job,
+    preflight_print,
+    prepare_print,
+    selected_indices,
+)
 from .tasks import PdfTaskBridge, Task, dispatch_pdf_request
 from .theme import (
     THEME_DARK,
@@ -667,6 +675,7 @@ class MainWindow(QMainWindow):
         self._project_source_checkpoint = frozenset()
         self._project_links_changed = False
         self._project_busy = False
+        self._print_busy = False
         self._project_loading = False
         self._project_credentials: dict[Path, str] = {}
         self.load_generation = {"front": 0, "back": 0}
@@ -712,6 +721,11 @@ class MainWindow(QMainWindow):
         self.preview.clear_sheet()
 
     def _build_ui(self):
+        print_menu = self.menuBar().addMenu("Печать")
+        self.print_action = print_menu.addAction("Печать…")
+        self.print_action.setShortcut(QKeySequence("Ctrl+P"))
+        self.print_action.setToolTip("Печать текущего документа в масштабе 100%, без подгонки")
+        self.print_action.triggered.connect(self.print_document)
         self.project_menu = self.menuBar().addMenu("Проект карточек")
         self.project_open_action = self.project_menu.addAction("Открыть проект…")
         self.project_open_action.setShortcut(QKeySequence("Ctrl+Shift+O"))
@@ -1425,6 +1439,17 @@ class MainWindow(QMainWindow):
 
     def _sync_toolbar_for_active_mode(self) -> None:
         self.project_menu.setEnabled(self.active_mode == MODE_CARDS and not self._project_busy)
+        ready_to_print = (
+            self.can_export_now()
+            if self.active_mode == MODE_CARDS
+            else self.pdf_workspace.can_save()
+        )
+        self.print_action.setEnabled(
+            ready_to_print
+            and not self._print_busy
+            and not self._project_loading
+            and not self._closing
+        )
         if not hasattr(self, "add_button"):
             return
         if self.active_mode == MODE_CARDS:
@@ -3970,6 +3995,95 @@ class MainWindow(QMainWindow):
         if export_btn is not None and clicked is export_btn:
             return "save_project" if export_btn.text() == "Сохранить проект" else "export_pdf"
         return "cancel"
+
+    def print_document(self) -> bool:
+        if self._print_busy or self._project_loading or self._closing or self._closed:
+            return False
+        if self.active_mode == MODE_CARDS:
+            self._flush_text_history()
+            if not self.can_export_now():
+                self.show_error("Завершите правки и дождитесь готовности листов перед печатью.")
+                return False
+            snapshot = PrintSnapshot(
+                sheets=snapshot_sheets(self.sheets),
+                fingerprints=tuple(
+                    dict.fromkeys(
+                        card.source.fingerprint
+                        for card in self.cards.values()
+                        if card.source.fingerprint is not None
+                    )
+                ),
+            )
+        else:
+            capture = getattr(self.pdf_workspace, "print_snapshot", None)
+            snapshot = capture() if capture is not None else None
+            if snapshot is None:
+                self.show_error("Завершите правки и исправьте ошибки PDF перед печатью.")
+                return False
+        self._print_busy = True
+        self._sync_toolbar_for_active_mode()
+
+        def finish():
+            self._print_busy = False
+            self._sync_toolbar_for_active_mode()
+
+        def failed(message):
+            finish()
+            if not self._closing and not self._closed:
+                self.show_error(message)
+
+        try:
+            printer = choose_printer(self, snapshot.sizes_mm)
+            if printer is None:
+                finish()
+                self.statusBar().showMessage("Печать отменена.")
+                return False
+            indices = selected_indices(printer, len(snapshot.sizes_mm))
+        except (ValueError, RuntimeError) as exc:
+            failed(str(exc))
+            return False
+        if self._closing or self._closed:
+            finish()
+            return False
+
+        def prepared(job):
+            if self._closing or self._closed:
+                job.cleanup()
+                finish()
+                return
+            try:
+                layouts = preflight_print(printer, job.pages)
+            except Exception as exc:
+                job.cleanup()
+                failed(str(exc))
+                return
+
+            def spool():
+                try:
+                    snapshot.validate_sources(self.original_guard)
+                    paint_print_job(printer, job.pages, layouts)
+                finally:
+                    job.cleanup()
+
+            def sent(_):
+                finish()
+                if not self._closing and not self._closed:
+                    self.statusBar().showMessage(
+                        "Задание передано принтеру · 100%. Правки остаются несохранёнными."
+                    )
+
+            self.statusBar().showMessage("Отправка задания принтеру · 100%…")
+            self.submit(spool, sent, failed)
+
+        self.statusBar().showMessage("Подготовка страниц и проверка печатной области…")
+        self.submit(
+            lambda: prepare_print(
+                snapshot, indices, worker=self.pdf_worker, guard=self.original_guard
+            ),
+            prepared,
+            failed,
+        )
+        return True
 
     def save(self, kind, *, close_on_success: bool = False) -> bool:
         self._flush_text_history()

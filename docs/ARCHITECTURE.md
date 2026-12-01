@@ -33,6 +33,7 @@ entry point calls `cardprint.app:main`. The project uses a `src/` layout and Hat
 | [ui/window.py](../src/cardprint/ui/window.py) | Dual-mode `MainWindow` shell (`QStackedWidget` + segmented mode switcher, `PdfWorkspaceBase`, `PdfEditorWidget` mounted by default in Mode 2, `PdfPlaceholderWorkspace` retained as fallback), `InspectorDialog`, `SourceListWidget`, `SideSlotCard` slots with `Лиц.` / `Обр.` badges, active-workspace routing, shared save/original/dirty guards, theme toggle, and task coordination. |
 | [ui/pdf_view.py](../src/cardprint/ui/pdf_view.py) | Mode 2 PDF Editor workspace: `PdfEditorWidget`, `PdfPageCanvas` (unrotated PDF points scene with separate zoom/rotation transform, move/resize handles, whiteout rubberband, raw ink capture, and interactive `AcroForm` field selection/click-to-toggle), `PdfFormFieldItem`, `PdfOverlayItem` / `_SelectionDecorItem`, `SignaturePadDialog`, `PdfPasswordDialog` & `PdfEncryptionPolicyDialog` (clearing password widgets on close), drag-and-drop & Up/Down page reorder, rotate/delete/merge page controls, conditional view-only mode with «Ввести пароль владельца…», byte-bounded `PdfUndoStack`, cached thumbnail rail by `(source_id, original_page_index)`, contextual + `AcroForm` inspector, Russian disclosures/read-only notices/capability/structural-loss warnings, and `open_seq`/`render_seq`/`save_seq` freshness tokens. |
 | [ui/tasks.py](../src/cardprint/ui/tasks.py) | `QRunnable` `Task` for pure image work and `PdfTaskBridge` (`error` + `error_exception` signals) for delivering `PdfWorkerClient` results onto the GUI thread. |
+| [ui/printing.py](../src/cardprint/ui/printing.py) | Immutable print capture, native print dialog, temporary 300 DPI pages, physical-size/printable-area preflight, and task-owned QPrinter/QPainter spooling. PDF preparation uses the existing export/process boundary. |
 | [tests/](../tests/) | Geometry, model, worker, processing, export, and Qt integration tests using artificial data. |
 | [scripts/](../scripts/) | Example generation and a GUI smoke test that saves screenshots and exports. |
 
@@ -163,7 +164,7 @@ started before the drag, and a modal export keeps its captured crop-mark flag.
 
 ## Background tasks and result freshness
 
-`MainWindow.submit` sends pure-image `Task` items to a `QThreadPool` with at most two
+`MainWindow.submit` sends image, file and print `Task` items to a `QThreadPool` with at most two
 worker threads. All PyMuPDF calls (inspection, batched thumbnails, 300 DPI page rendering,
 and staged PDF validation) are routed via `submit_pdf` / `PdfTaskBridge` to one `spawn`
 child process owned by `PdfWorkerClient`, never across concurrent Qt threads. `tasks`
@@ -392,6 +393,59 @@ already published files are retained, including replacements of old outputs. Fai
 never acknowledges the captured export checkpoint. This is per-file atomicity where
 supported, not a filesystem-wide transaction; the existing exclusive-copy fallback
 and process-crash staging limitations still apply.
+
+## Direct printing (T-17)
+
+The shared «Печать…» action (`Ctrl+P`) captures either all ready A4 sheets through
+`snapshot_sheets` or a validated `PdfSessionSnapshot` after flushing text history.
+Draft geometry, pending card processing and invalid PDF overlays block printing.
+One window print job owns its `QPrinter`; later edits or mode changes do not mutate
+the captured revision. No print outcome advances project/export checkpoints.
+
+The GUI creates a native `QPrintDialog` with page ranges/copies and a 100% scale
+instruction. File output is disabled and rejected after acceptance, keeping file
+writes behind the existing safe-save workflow. `selected_indices` handles ranges
+and reverse order; unsupported range modes are rejected. Printer-supported copies
+are delegated to the driver; otherwise the paint loop implements collated or
+uncollated copies once.
+
+`prepare_print` runs on a task. A4 uses shared `render_sheet` at 300 DPI, including
+crop marks and text. PDF uses the existing edited-PDF exporter for the selected
+page snapshot (including forms/overlays), then renders through the T-19 process.
+Actual CropBox dimensions and effective rotations are converted from points via
+the shared `MM_TO_PT` constant. User-authenticated encrypted sources must permit
+high-quality printing; the existing edit/export permission restrictions also apply.
+Pages are prepared sequentially into a private `TemporaryDirectory`; this avoids
+retaining all print rasters in RAM (worker caches remain separately bounded).
+The temporary edited PDF and PNGs contain plaintext document content. Cleanup runs
+on success, cancellation before spooling and ordinary failures; an OS crash may
+leave `cardprint-print-*` in the user's temporary directory. Nothing is uploaded.
+
+On the GUI thread, `preflight_print` checks every selected page before
+`QPainter.begin`, including the first sheet's user-selected paper, supported/custom
+sizes and the standard-mode `pageRect` (hardware/user margins). Every nonwhite
+pixel of the final 300 DPI raster participates in content bounds; no threshold or
+retouching is applied. A 0.5 mm paper-size tolerance accommodates device/Qt rounding
+to PDF points, but the drawn content retains its exact requested physical dimensions.
+Clipping is rejected without a margin tolerance. Subsequent mixed page formats are
+configured individually; unsupported formats fail the whole preflight. If a range
+or reversed order starts with another size, the user must select that first format
+in the print dialog. Custom sizes use exact, rather than fuzzy, standard-size matching.
+
+The prepared layouts then use FullPage coordinates, anchored at the physical paper
+origin. The task exclusively owns QPrinter/QPainter and draws QImages into
+`width_mm * logicalDpiX / 25.4` by `height_mm * logicalDpiY / 25.4`, never into a fitted
+printable rectangle. Sources are revalidated before/after preparation and immediately
+before spooling. A close during preparation discards the result; an already accepted
+spool task finishes before close. Errors attempt `abort` and explain possible partial
+printing. FullPage changes coordinates, not hardware borderless capability.
+
+Qt documents [printer coordinate systems](https://doc.qt.io/qt-6/qprinter.html),
+[device minimum margins](https://doc.qt.io/qt-6/qpagelayout.html), and
+[QPrinter painting in worker threads](https://doc.qt.io/qt-6/threads-modules.html).
+Tests exercise the installed Qt PDF paint device and artificial documents, not a
+physical printer. Driver scaling, native platform dialogs and physical ruler
+calibration remain unverified; README describes the manual calibration workflow.
 
 ## Extension points
 
